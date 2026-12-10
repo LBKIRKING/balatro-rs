@@ -14,6 +14,32 @@ use crate::rank::HandRank;
 // Hand, SelectHand and MadeHand are all representations of a collection of Card,
 // just at different phases in the cycle of selecting, executing and scoring cards.
 // Hand represents all drawn cards, cards available for action (play/discard).
+/// Hand-detection rules some jokers change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HandRules {
+    pub four_fingers: bool,
+    pub shortcut: bool,
+    pub smeared: bool,
+}
+
+impl HandRules {
+    fn straight_flush_size(&self) -> usize {
+        if self.four_fingers {
+            4
+        } else {
+            5
+        }
+    }
+
+    pub fn suit_group(&self, suit: Suit) -> Suit {
+        match (self.smeared, suit) {
+            (true, Suit::Diamond) => Suit::Heart,
+            (true, Suit::Club) => Suit::Spade,
+            _ => suit,
+        }
+    }
+}
+
 // SelectHand represents (up to 5) cards user selects from hand for action.
 // MadeHand represents actual poker hand level and associated cards from a selected hand.
 
@@ -45,6 +71,7 @@ impl SelectHand {
         self.0.len()
     }
     // Get all values in a hand. Sorted lowest to highest.
+    #[allow(dead_code)] // kept for tests
     fn values(&self) -> Vec<Value> {
         self.0.iter().map(|x| x.value).sorted().collect()
     }
@@ -125,6 +152,11 @@ impl SelectHand {
     // OnePair
     // HighCard
     pub fn best_hand(&self) -> Result<MadeHand, PlayHandError> {
+        self.best_hand_with(HandRules::default())
+    }
+
+    /// `best_hand` under joker rules (Four Fingers, Shortcut, Smeared).
+    pub fn best_hand_with(&self, rules: HandRules) -> Result<MadeHand, PlayHandError> {
         if self.0.is_empty() {
             return Err(PlayHandError::NoCards);
         }
@@ -134,23 +166,23 @@ impl SelectHand {
 
         // We start trying to evaluate best hands first, so we
         // can return best hand right when we find it.
-        let (hand, rank) = if let Some(hand) = self.is_flush_five() {
+        let (hand, rank) = if let Some(hand) = self.is_flush_five_with(rules) {
             (hand, HandRank::FlushFive)
-        } else if let Some(hand) = self.is_flush_house() {
+        } else if let Some(hand) = self.is_flush_house_with(rules) {
             (hand, HandRank::FlushHouse)
         } else if let Some(hand) = self.is_five_of_kind() {
             (hand, HandRank::FiveOfAKind)
-        } else if let Some(hand) = self.is_royal_flush() {
+        } else if let Some(hand) = self.is_royal_flush_with(rules) {
             (hand, HandRank::RoyalFlush)
-        } else if let Some(hand) = self.is_straight_flush() {
+        } else if let Some(hand) = self.is_straight_flush_with(rules) {
             (hand, HandRank::StraightFlush)
         } else if let Some(hand) = self.is_four_of_kind() {
             (hand, HandRank::FourOfAKind)
         } else if let Some(hand) = self.is_fullhouse() {
             (hand, HandRank::FullHouse)
-        } else if let Some(hand) = self.is_flush() {
+        } else if let Some(hand) = self.is_flush_with(rules) {
             (hand, HandRank::Flush)
-        } else if let Some(hand) = self.is_straight() {
+        } else if let Some(hand) = self.is_straight_with(rules) {
             (hand, HandRank::Straight)
         } else if let Some(hand) = self.is_three_of_kind() {
             (hand, HandRank::ThreeOfAKind)
@@ -223,68 +255,6 @@ impl SelectHand {
         Some(SelectHand::new(self.cards_of_values(&[value])))
     }
 
-    pub(crate) fn is_straight(&self) -> Option<SelectHand> {
-        if self.len() != 5 {
-            return None;
-        }
-        // Iterate our sorted values. Each value must be one more than the previous.
-        let values = self.values();
-        if values.windows(2).all(|v| (v[1] as u16 - v[0] as u16) == 1) {
-            return Some(self.clone());
-        }
-
-        // Special case for low ace.
-        // Values are sorted with Ace as high (2, 3, 4, 5, A)
-        // Therefore, we can check that last value is ace, first value is two.
-        // Then remove the last value (ace) from vec and check for incremental values
-        // for everything else (2, 3, 4, 5).
-        if values[4] == Value::Ace && values[0] == Value::Two {
-            let skip_last: Vec<Value> = values.into_iter().rev().skip(1).rev().collect();
-            if skip_last
-                .windows(2)
-                .all(|v| (v[1] as u16 - v[0] as u16) == 1)
-            {
-                return Some(self.clone());
-            }
-        }
-        None
-    }
-
-    pub(crate) fn is_flush(&self) -> Option<SelectHand> {
-        if self.len() < 5 {
-            return None;
-        }
-        // Each wild card in hand reduces the number of a suit needed to make a flush
-        // since a wild can be any suit.
-        let wilds: Vec<Card> = self
-            .0
-            .iter()
-            .filter(|c| c.enhancement == Some(Enhancement::Wild))
-            .cloned()
-            .collect();
-        let wild_count = wilds.len();
-        let needed = 5usize.saturating_sub(wild_count);
-
-        if needed == 0 {
-            return Some(self.clone());
-        }
-
-        let mut suit_groups: IndexMap<Suit, Vec<Card>> = IndexMap::new();
-        for card in self
-            .0
-            .iter()
-            .filter(|c| c.enhancement != Some(Enhancement::Wild))
-        {
-            suit_groups.entry(card.suit).or_default().push(*card);
-        }
-
-        if let Some((_, mut cards)) = suit_groups.into_iter().find(|(_, v)| v.len() >= needed) {
-            cards.extend(wilds);
-            return Some(SelectHand::new(cards));
-        }
-        None
-    }
-
     pub(crate) fn is_fullhouse(&self) -> Option<SelectHand> {
         if self.len() < 5 {
             return None;
@@ -314,28 +284,6 @@ impl SelectHand {
         Some(SelectHand::new(self.cards_of_values(&[value])))
     }
 
-    pub(crate) fn is_straight_flush(&self) -> Option<SelectHand> {
-        if self.is_flush().is_some() && self.is_straight().is_some() {
-            return Some(self.clone());
-        }
-        None
-    }
-
-    pub(crate) fn is_royal_flush(&self) -> Option<SelectHand> {
-        if self.is_straight_flush().is_some()
-            && self.values().into_iter().eq(vec![
-                Value::Ten,
-                Value::Jack,
-                Value::Queen,
-                Value::King,
-                Value::Ace,
-            ])
-        {
-            return Some(self.clone());
-        }
-        None
-    }
-
     pub(crate) fn is_five_of_kind(&self) -> Option<SelectHand> {
         if self.len() < 5 {
             return None;
@@ -347,18 +295,149 @@ impl SelectHand {
         Some(SelectHand::new(self.cards_of_values(&[value])))
     }
 
+    pub(crate) fn is_straight(&self) -> Option<SelectHand> {
+        self.is_straight_with(HandRules::default())
+    }
+
+    pub(crate) fn is_flush(&self) -> Option<SelectHand> {
+        self.is_flush_with(HandRules::default())
+    }
+
+    #[allow(dead_code)] // kept for tests
+    pub(crate) fn is_straight_flush(&self) -> Option<SelectHand> {
+        self.is_straight_flush_with(HandRules::default())
+    }
+
+    #[allow(dead_code)] // kept for tests
+    pub(crate) fn is_royal_flush(&self) -> Option<SelectHand> {
+        self.is_royal_flush_with(HandRules::default())
+    }
+
+    #[allow(dead_code)] // kept for tests
     pub(crate) fn is_flush_house(&self) -> Option<SelectHand> {
-        if self.is_flush().is_some() && self.is_fullhouse().is_some() {
+        self.is_flush_house_with(HandRules::default())
+    }
+
+    #[allow(dead_code)] // kept for tests
+    pub(crate) fn is_flush_five(&self) -> Option<SelectHand> {
+        self.is_flush_five_with(HandRules::default())
+    }
+
+    /// Longest run of ranks (Ace high and low); Shortcut allows gaps of one rank.
+    pub(crate) fn is_straight_with(&self, rules: HandRules) -> Option<SelectHand> {
+        let need = rules.straight_flush_size();
+        if self.len() < need {
+            return None;
+        }
+        // rank slots 1..=14, Ace in both 1 and 14
+        let mut present = [false; 15];
+        for c in &self.0 {
+            let v = c.value as usize + 2;
+            present[v] = true;
+            if c.value == Value::Ace {
+                present[1] = true;
+            }
+        }
+        let max_step = if rules.shortcut { 2 } else { 1 };
+        fn longest(v: usize, present: &[bool; 15], max_step: usize) -> Vec<usize> {
+            let mut best = vec![v];
+            for step in 1..=max_step {
+                let n = v + step;
+                if n < 15 && present[n] {
+                    let mut chain = vec![v];
+                    chain.extend(longest(n, present, max_step));
+                    if chain.len() > best.len() {
+                        best = chain;
+                    }
+                }
+            }
+            best
+        }
+        let chain = (1..15)
+            .filter(|&v| present[v])
+            .map(|v| longest(v, &present, max_step))
+            .max_by_key(|c| c.len())?;
+        if chain.len() < need {
+            return None;
+        }
+        let in_chain = |c: &Card| {
+            let v = c.value as usize + 2;
+            chain.contains(&v) || (c.value == Value::Ace && chain.contains(&1))
+        };
+        Some(SelectHand::new(self.0.iter().filter(|c| in_chain(c)).cloned().collect()))
+    }
+
+    /// Wilds fill any suit; Smeared merges Hearts/Diamonds and Spades/Clubs.
+    pub(crate) fn is_flush_with(&self, rules: HandRules) -> Option<SelectHand> {
+        let size = rules.straight_flush_size();
+        if self.len() < size {
+            return None;
+        }
+        let wilds: Vec<Card> = self
+            .0
+            .iter()
+            .filter(|c| c.enhancement == Some(Enhancement::Wild))
+            .cloned()
+            .collect();
+        let needed = size.saturating_sub(wilds.len());
+        if needed == 0 {
+            return Some(self.clone());
+        }
+        let mut suit_groups: IndexMap<Suit, Vec<Card>> = IndexMap::new();
+        for card in self
+            .0
+            .iter()
+            .filter(|c| c.enhancement != Some(Enhancement::Wild))
+        {
+            suit_groups.entry(rules.suit_group(card.suit)).or_default().push(*card);
+        }
+        let (_, group) = suit_groups.into_iter().find(|(_, v)| v.len() >= needed)?;
+        Some(SelectHand::new(
+            self.0
+                .iter()
+                .filter(|c| c.enhancement == Some(Enhancement::Wild) || group.contains(c))
+                .cloned()
+                .collect(),
+        ))
+    }
+
+    pub(crate) fn is_straight_flush_with(&self, rules: HandRules) -> Option<SelectHand> {
+        let flush = self.is_flush_with(rules)?;
+        let straight = self.is_straight_with(rules)?;
+        Some(self.union(&flush, &straight))
+    }
+
+    pub(crate) fn is_royal_flush_with(&self, rules: HandRules) -> Option<SelectHand> {
+        let sf = self.is_straight_flush_with(rules)?;
+        let straight = self.is_straight_with(rules)?;
+        let royal = straight.0.iter().any(|c| c.value == Value::Ace)
+            && straight.0.iter().all(|c| c.value >= Value::Ten);
+        royal.then_some(sf)
+    }
+
+    pub(crate) fn is_flush_house_with(&self, rules: HandRules) -> Option<SelectHand> {
+        if self.is_flush_with(rules).is_some() && self.is_fullhouse().is_some() {
             return Some(self.clone());
         }
         None
     }
 
-    pub(crate) fn is_flush_five(&self) -> Option<SelectHand> {
-        if self.is_flush().is_some() && self.is_five_of_kind().is_some() {
+    pub(crate) fn is_flush_five_with(&self, rules: HandRules) -> Option<SelectHand> {
+        if self.is_flush_with(rules).is_some() && self.is_five_of_kind().is_some() {
             return Some(self.clone());
         }
         None
+    }
+
+    /// Cards in either hand, in played order.
+    fn union(&self, a: &SelectHand, b: &SelectHand) -> SelectHand {
+        SelectHand::new(
+            self.0
+                .iter()
+                .filter(|c| a.0.contains(c) || b.0.contains(c))
+                .cloned()
+                .collect(),
+        )
     }
 }
 

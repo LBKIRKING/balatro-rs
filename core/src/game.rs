@@ -7,10 +7,10 @@ use crate::consumable::Consumable;
 use crate::deck::Deck;
 use crate::effect::{EffectRegistry, Effects, RuleFlag};
 use crate::error::GameError;
-use crate::hand::{MadeHand, SelectHand};
-use crate::joker::{joker_display, JokerEffects, JokerState, Jokers};
+use crate::hand::{HandRules, MadeHand, SelectHand};
+use crate::joker::{joker_display, JokerEffects, JokerState, Jokers, SelectorValue};
 use crate::pack::{OpenPackState, Pack, PackCategory, PackContent};
-use crate::planet::Planetarium;
+use crate::planet::{Planetarium, Planets};
 use crate::rank::HandRank;
 use crate::rng::{Backend, FastBackend, RealBackend, RngBackend};
 use crate::score::{ScoreSource, ScoreStep, ScoreTrace};
@@ -35,6 +35,18 @@ fn default_backend() -> Backend {
 
 fn default_reroll_cost() -> usize {
     5
+}
+
+/// Run history some jokers key off.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Default)]
+pub struct JokerTracking {
+    /// Every Planet card used this run (Satellite counts the distinct ones).
+    pub planets_used: Vec<Planets>,
+    pub lucky_triggers_this_hand: usize,
+    pub blinds_skipped: usize,
+    /// (joker name, dollars) paid at the next cash out by jokers, for the round just won.
+    pub round_end_rows: Vec<(String, usize)>,
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -131,6 +143,9 @@ pub struct Game {
     // open pack state (set when a pack is purchased and being opened)
     #[cfg_attr(feature = "serde", serde(default))]
     pub open_pack: Option<OpenPackState>,
+
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tracking: JokerTracking,
 }
 
 impl Game {
@@ -203,6 +218,7 @@ impl Game {
             tarot_prev_stage: None,
             spectral_prev_stage: None,
             open_pack: None,
+            tracking: JokerTracking::default(),
             seed,
             seed_str,
             backend,
@@ -239,8 +255,14 @@ impl Game {
     /// Hand size dealt each round — Paint Brush / Palette raise the
     /// baseline; Manacle (while active) then subtracts one from that.
     pub fn hand_size(&self) -> usize {
+        let stuntmen = self
+            .jokers
+            .iter()
+            .filter(|j| matches!(j, Jokers::Stuntman(_)))
+            .count();
         let base = (self.config.available + self.vouchers.hand_size_bonus())
-            .min(self.config.available_max);
+            .min(self.config.available_max)
+            .saturating_sub(2 * stuntmen);
         if self.active_boss() == Some(BossBlind::Manacle) {
             base.saturating_sub(1)
         } else {
@@ -322,6 +344,7 @@ impl Game {
     // cards are swapped out and replacements drawn in. `self.available` still
     // reflects what was actually held in hand at the moment the round ended.
     fn handle_round_end(&mut self) {
+        self.tracking.round_end_rows.clear();
         for e in self.effect_registry.on_round_end.clone() {
             if let Effects::OnRoundEnd(f) = e {
                 f.lock().unwrap()(self)
@@ -383,6 +406,10 @@ impl Game {
         for j in self.jokers.iter_mut() {
             self.backend.roll_discard_selector(j);
         }
+        let ids: Vec<usize> = self.jokers.iter().map(|j| j.instance_id()).collect();
+        for id in ids {
+            self.roll_round_selector(id);
+        }
     }
 
     // draw from deck to available
@@ -428,7 +455,11 @@ impl Game {
         }
         self.plays -= 1;
         let selected = SelectHand::new(self.available.selected());
-        let best = selected.best_hand()?;
+        let mut best = selected.best_hand_with(self.hand_rules())?;
+        if self.has_rule(RuleFlag::Splash) {
+            best.hand = SelectHand::new(best.all.clone());
+        }
+        self.before_scoring(&mut best);
         let scored = best.clone();
         let score = self.calc_score(best);
         let clear_blind = self.handle_score(score)?;
@@ -577,8 +608,233 @@ impl Game {
     }
 
     pub fn prob_roll(&mut self, numerator: u32, denominator: u32) -> bool {
+        let oops = self
+            .jokers
+            .iter()
+            .filter(|j| matches!(j, Jokers::OopsAllSixes(_)))
+            .count() as u32;
+        let mult = self.prob_mult.saturating_mul(1 << oops.min(16));
         self.backend
-            .prob_roll(numerator.saturating_mul(self.prob_mult), denominator)
+            .prob_roll(numerator.saturating_mul(mult), denominator)
+    }
+
+    pub fn roll_range(&mut self, lo: usize, hi: usize) -> usize {
+        self.backend.roll_range(lo, hi)
+    }
+
+    pub(crate) fn has_rule(&self, flag: RuleFlag) -> bool {
+        self.effect_registry.rule_flags.contains(&flag)
+    }
+
+    pub(crate) fn hand_rules(&self) -> HandRules {
+        HandRules {
+            four_fingers: self.has_rule(RuleFlag::FourFingers),
+            shortcut: self.has_rule(RuleFlag::Shortcut),
+            smeared: self.has_rule(RuleFlag::Smeared),
+        }
+    }
+
+    /// Suit check that honours Wild cards and Smeared Joker.
+    pub(crate) fn suit_is(&self, card: &Card, suit: Suit) -> bool {
+        if card.enhancement == Some(Enhancement::Stone) {
+            return false;
+        }
+        let rules = self.hand_rules();
+        card.enhancement == Some(Enhancement::Wild)
+            || rules.suit_group(card.suit) == rules.suit_group(suit)
+    }
+
+    pub fn joker_sell_value(&self, j: &Jokers) -> usize {
+        j.sell_value() + j.state().extra_value
+    }
+
+    /// Re-register joker effects after the joker list changed.
+    pub fn jokers_changed(&mut self) {
+        self.roll_missing_selectors();
+        self.effect_registry
+            .register_jokers(self.jokers.clone(), &self.clone());
+        let showman = self.has_rule(RuleFlag::Showman);
+        self.backend.set_showman(showman);
+    }
+
+    pub(crate) fn remove_joker(&mut self, id: usize) {
+        if let Some(i) = self.jokers.iter().position(|j| j.instance_id() == id) {
+            let removed = self.jokers.remove(i);
+            if removed.edition() == Edition::Negative {
+                self.config.joker_slots = self.config.joker_slots.saturating_sub(1);
+            }
+            self.jokers_changed();
+        }
+    }
+
+    /// Dollars a joker adds to the next cash out.
+    pub(crate) fn pay_at_cashout(&mut self, joker: &str, dollars: usize) {
+        if dollars > 0 {
+            self.reward += dollars;
+            self.tracking.round_end_rows.push((joker.to_string(), dollars));
+        }
+    }
+
+    pub(crate) fn on_cards_added(&mut self, n: usize) {
+        for j in self.jokers.iter_mut() {
+            if let Jokers::Hologram(_) = j {
+                j.state_mut().counter += 0.25 * n as f32;
+            }
+        }
+    }
+
+    fn on_planet_used(&mut self, planet: Planets) {
+        self.tracking.planets_used.push(planet);
+        for j in self.jokers.iter_mut() {
+            if let Jokers::Constellation(_) = j {
+                j.state_mut().counter += 0.1;
+            }
+        }
+    }
+
+    /// Madness and Ceremonial Dagger act when a blind is selected.
+    fn on_blind_selected(&mut self, blind: Blind) {
+        for joker in self.jokers.clone() {
+            let id = joker.instance_id();
+            let Some(pos) = self.jokers.iter().position(|j| j.instance_id() == id) else {
+                continue; // destroyed earlier in this loop
+            };
+            match joker {
+                Jokers::Madness(_) if blind != Blind::Boss => {
+                    if let Some(s) = self.joker_state_mut(id) {
+                        s.counter += 0.5;
+                    }
+                    let victims: Vec<usize> = self
+                        .jokers
+                        .iter()
+                        .filter(|j| j.instance_id() != id && !j.stickers().eternal)
+                        .map(|j| j.instance_id())
+                        .collect();
+                    if !victims.is_empty() {
+                        let pick = victims[self.roll_range(0, victims.len() - 1)];
+                        self.remove_joker(pick);
+                    }
+                }
+                Jokers::CeremonialDagger(_) => {
+                    let Some(right) = self.jokers.get(pos + 1).cloned() else {
+                        continue;
+                    };
+                    if right.stickers().eternal {
+                        continue;
+                    }
+                    let gain = 2 * self.joker_sell_value(&right);
+                    if let Some(s) = self.joker_state_mut(id) {
+                        s.counter += gain as f32;
+                    }
+                    self.remove_joker(right.instance_id());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Vampire strips enhancements from scoring cards before they score.
+    fn before_scoring(&mut self, hand: &mut MadeHand) {
+        let vampires: Vec<usize> = self
+            .jokers
+            .iter()
+            .filter(|j| matches!(j, Jokers::Vampire(_)))
+            .map(|j| j.instance_id())
+            .collect();
+        if vampires.is_empty() {
+            return;
+        }
+        let mut cards = hand.hand.cards();
+        let mut stripped = Vec::new();
+        for c in cards.iter_mut() {
+            if c.enhancement.is_some() && !self.is_card_debuffed(c) {
+                c.enhancement = None;
+                stripped.push(c.id);
+            }
+        }
+        if stripped.is_empty() {
+            return;
+        }
+        for id in &stripped {
+            self.mutate_card(*id, |c| c.enhancement = None);
+        }
+        for c in hand.all.iter_mut() {
+            if stripped.contains(&c.id) {
+                c.enhancement = None;
+            }
+        }
+        hand.hand = SelectHand::new(cards);
+        for id in vampires {
+            if let Some(s) = self.joker_state_mut(id) {
+                s.counter += 0.1 * stripped.len() as f32;
+            }
+        }
+    }
+
+    /// Give selector jokers that have none yet their first target.
+    fn roll_missing_selectors(&mut self) {
+        let missing: Vec<usize> = self
+            .jokers
+            .iter()
+            .filter(|j| {
+                j.state().selector.is_none()
+                    && matches!(
+                        j,
+                        Jokers::AncientJoker(_) | Jokers::TheIdol(_) | Jokers::ToDoList(_)
+                    )
+            })
+            .map(|j| j.instance_id())
+            .collect();
+        for id in missing {
+            self.roll_round_selector(id);
+        }
+    }
+
+    /// New round target for Ancient Joker, The Idol and To Do List.
+    fn roll_round_selector(&mut self, id: usize) {
+        let Some(joker) = self.jokers.iter().find(|j| j.instance_id() == id).cloned() else {
+            return;
+        };
+        let current = joker.state().selector;
+        let next = match joker {
+            Jokers::AncientJoker(_) => {
+                let suits: Vec<Suit> = Suit::iter()
+                    .filter(|s| current != Some(SelectorValue::Suit(*s)))
+                    .collect();
+                Some(SelectorValue::Suit(suits[self.roll_range(0, suits.len() - 1)]))
+            }
+            Jokers::TheIdol(_) => {
+                let cards: Vec<Card> = self
+                    .full_deck()
+                    .into_iter()
+                    .filter(|c| c.enhancement != Some(Enhancement::Stone))
+                    .collect();
+                if cards.is_empty() {
+                    None
+                } else {
+                    let c = self.backend.pick_random_card(cards);
+                    Some(SelectorValue::Card(c.value, c.suit))
+                }
+            }
+            Jokers::ToDoList(_) => {
+                let hands: Vec<HandRank> = HandRank::iter()
+                    .filter(|h| {
+                        !matches!(
+                            h,
+                            HandRank::RoyalFlush
+                                | HandRank::FiveOfAKind
+                                | HandRank::FlushHouse
+                                | HandRank::FlushFive
+                        ) && current != Some(SelectorValue::Hand(*h))
+                    })
+                    .collect();
+                Some(SelectorValue::Hand(hands[self.roll_range(0, hands.len() - 1)]))
+            }
+            _ => return,
+        };
+        if let Some(s) = self.joker_state_mut(id) {
+            s.selector = next;
+        }
     }
 
     pub fn calc_score(&mut self, hand: MadeHand) -> usize {
@@ -647,6 +903,7 @@ impl Game {
         mut trace: Option<&mut ScoreTrace>,
     ) -> usize {
         self.boss_triggered_this_hand = false;
+        self.tracking.lucky_triggers_this_hand = 0;
 
         // compute chips and mult from hand level
         let chips_before = self.chips;
@@ -726,11 +983,17 @@ impl Game {
                     Some(Enhancement::Mult) => self.mult += 4,
                     Some(Enhancement::Glass) => self.mult *= 2,
                     Some(Enhancement::Lucky) => {
+                        let mut hit = false;
                         if self.prob_roll(1, 5) {
                             self.mult += 20;
+                            hit = true;
                         }
                         if self.prob_roll(1, 15) {
                             self.money += 20;
+                            hit = true;
+                        }
+                        if hit {
+                            self.tracking.lucky_triggers_this_hand += 1;
                         }
                     }
                     _ => {}
@@ -1007,7 +1270,7 @@ impl Game {
         if idx >= self.jokers.len() {
             return Err(GameError::InvalidAction);
         }
-        self.money += self.jokers[idx].sell_value();
+        self.money += self.joker_sell_value(&self.jokers[idx]);
         let sold = self.jokers.remove(idx);
         for e in sold.effects(self) {
             if let Effects::OnSell(f) = e {
@@ -1028,8 +1291,7 @@ impl Game {
         if !still_owned {
             self.backend.on_joker_sold(&sold);
         }
-        self.effect_registry
-            .register_jokers(self.jokers.clone(), &self.clone());
+        self.jokers_changed();
         Ok(())
     }
 
@@ -1063,8 +1325,7 @@ impl Game {
         self.money -= self.price(joker.cost());
         self.backend.on_joker_bought(&joker);
         self.jokers.push(joker);
-        self.effect_registry
-            .register_jokers(self.jokers.clone(), &self.clone());
+        self.jokers_changed();
         Ok(())
     }
 
@@ -1150,6 +1411,7 @@ impl Game {
         let bought = self.shop.buy_card(&card)?;
         self.money -= cost;
         self.deck.push(bought);
+        self.on_cards_added(1);
         Ok(())
     }
 
@@ -1194,6 +1456,7 @@ impl Game {
         match consumable {
             Consumable::Planet(planet) => {
                 self.planetarium.level_up(planet.hand_rank());
+                self.on_planet_used(planet);
                 self.last_consumable_used = Some(Consumable::Planet(planet));
             }
             Consumable::Tarot(t) => {
@@ -1340,6 +1603,7 @@ impl Game {
             }
             PackContent::Planet(p) => {
                 self.planetarium.level_up(p.hand_rank());
+                self.on_planet_used(p);
             }
             PackContent::Joker(j) => {
                 if j.edition() == Edition::Negative {
@@ -1350,11 +1614,11 @@ impl Game {
                     return Err(GameError::NoAvailableSlot);
                 }
                 self.jokers.push(j);
-                self.effect_registry
-                    .register_jokers(self.jokers.clone(), &self.clone());
+                self.jokers_changed();
             }
             PackContent::PlayingCard(c) => {
                 self.deck.push(c);
+                self.on_cards_added(1);
             }
             PackContent::Spectral(s) => {
                 s.apply(self)?;
@@ -1414,6 +1678,7 @@ impl Game {
         }
         self.blind = Some(blind);
         self.stage = Stage::Blind(blind);
+        self.on_blind_selected(blind);
         // Per-round resources are set here, at the start of the round, not
         // only in `clear_blind` at the end of the previous one — anything
         // bought in the shop in between (Grabber, Wasteful, Hieroglyph...)
@@ -1440,6 +1705,7 @@ impl Game {
         }
         self.blind = Some(blind);
         self.stage = Stage::PreBlind();
+        self.tracking.blinds_skipped += 1;
         let tag = self
             .skip_tag(blind)
             .expect("blind is not Boss, checked above");
