@@ -55,6 +55,19 @@ pub struct JokerTracking {
 }
 
 /// Turtle Bean (house rule): +4 hand size, one less after each round.
+/// 0 = adds Mult (or neither), 1 = adds and multiplies, 2 = only multiplies.
+fn mult_order(j: &Jokers) -> u8 {
+    use balatro_types::Categories::*;
+    let cat = j.category();
+    let adds = matches!(cat, AdditiveMult | ChipsAndAdditiveMult) || j.edition() == Edition::Holographic;
+    let mults = cat == MultiplicativeMult || j.edition() == Edition::Polychrome;
+    match (adds, mults) {
+        (_, false) => 0,
+        (true, true) => 1,
+        (false, true) => 2,
+    }
+}
+
 pub(crate) const TURTLE_BEAN_SIZE: usize = 4;
 
 fn turtle_bean_size(j: &Jokers) -> usize {
@@ -764,6 +777,9 @@ impl Game {
 
     /// Re-register joker effects after the joker list changed.
     pub fn jokers_changed(&mut self) {
+        if self.config.order_jokers {
+            self.jokers.sort_by_key(mult_order);
+        }
         self.roll_missing_selectors();
         self.effect_registry
             .register_jokers(self.jokers.clone(), &self.clone());

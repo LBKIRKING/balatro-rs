@@ -4587,6 +4587,46 @@ mod added_joker_tests {
         j
     }
 
+    #[test]
+    fn order_jokers_puts_plus_mult_left_of_x_mult() {
+        let mut g = Game::default();
+        g.config.order_jokers = true;
+        g.start();
+        let mut poly = Jokers::TheJoker(TheJoker::default());
+        poly.set_edition(Edition::Polychrome);
+        let mut holo_duo = Jokers::TheDuo(TheDuo::default());
+        holo_duo.set_edition(Edition::Holographic);
+        for j in [
+            Jokers::TheDuo(TheDuo::default()),
+            Jokers::Banner(Banner::default()),
+            poly,
+            Jokers::TheJoker(TheJoker::default()),
+            holo_duo,
+            Jokers::Scholar(Scholar::default()),
+        ] {
+            g.jokers.push(with_id(j));
+            g.jokers_changed();
+        }
+        let order: Vec<(&str, Edition)> = g.jokers.iter().map(|j| (j.name(), j.edition())).collect();
+        assert_eq!(
+            order,
+            vec![
+                ("Banner", Edition::Base),
+                ("Joker", Edition::Base),
+                ("Scholar", Edition::Base),
+                ("Joker", Edition::Polychrome),
+                ("The Duo", Edition::Holographic),
+                ("The Duo", Edition::Base),
+            ]
+        );
+    }
+
+    #[test]
+    fn order_jokers_off_by_default() {
+        let g = game_pre(vec![Jokers::TheDuo(TheDuo::default()), Jokers::TheJoker(TheJoker::default())]);
+        assert_eq!(g.jokers[0].name(), "The Duo");
+    }
+
     /// Fresh game in the small blind holding these jokers.
     fn game_with(jokers: Vec<Jokers>) -> Game {
         let mut g = Game::default();
