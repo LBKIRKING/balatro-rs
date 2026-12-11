@@ -1,11 +1,11 @@
 use crate::action::{Action, MoveDirection};
 use crate::ante::Ante;
 use crate::available::Available;
-use crate::card::{card_display, Card, Edition, Enhancement, Seal, Suit};
+use crate::card::{card_display, Card, Edition, Enhancement, Seal, Suit, Value};
 use crate::config::{Config, RngMode};
 use crate::consumable::Consumable;
 use crate::deck::Deck;
-use crate::effect::{EffectRegistry, Effects, RuleFlag};
+use crate::effect::{EffectRegistry, Effects, RuleFlag, HELD_POS};
 use crate::error::GameError;
 use crate::hand::{HandRules, MadeHand, SelectHand};
 use crate::joker::{joker_display, JokerEffects, JokerState, Jokers, SelectorValue};
@@ -15,13 +15,15 @@ use crate::rank::HandRank;
 use crate::rng::{Backend, FastBackend, RealBackend, RngBackend};
 use crate::score::{ScoreSource, ScoreStep, ScoreTrace};
 use crate::shop::{Shop, ShopContext};
-use crate::spectral::SpectralEffect;
+use crate::spectral::{Spectral, SpectralEffect};
 use crate::stage::{Blind, BlindExt, End, Stage};
 use crate::tag::Tag;
 use crate::tarot::{Tarot, TarotEffect};
 use crate::voucher::{Voucher, Vouchers};
 
 use balatro_types::BossBlind;
+use balatro_types::Rarity;
+use itertools::Itertools;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashSet;
@@ -47,6 +49,16 @@ pub struct JokerTracking {
     pub blinds_skipped: usize,
     /// (joker name, dollars) paid at the next cash out by jokers, for the round just won.
     pub round_end_rows: Vec<(String, usize)>,
+    /// Tarot cards used this run (Fortune Teller).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tarots_used: usize,
+}
+
+/// Turtle Bean (house rule): +4 hand size, one less after each round.
+pub(crate) const TURTLE_BEAN_SIZE: usize = 4;
+
+fn turtle_bean_size(j: &Jokers) -> usize {
+    TURTLE_BEAN_SIZE.saturating_sub(j.state().counter as usize)
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -255,14 +267,21 @@ impl Game {
     /// Hand size dealt each round — Paint Brush / Palette raise the
     /// baseline; Manacle (while active) then subtracts one from that.
     pub fn hand_size(&self) -> usize {
-        let stuntmen = self
-            .jokers
-            .iter()
-            .filter(|j| matches!(j, Jokers::Stuntman(_)))
-            .count();
-        let base = (self.config.available + self.vouchers.hand_size_bonus())
+        let mut plus = 0usize;
+        let mut minus = 0usize;
+        for j in &self.jokers {
+            match j {
+                Jokers::Stuntman(_) => minus += 2,
+                Jokers::MerryAndy(_) => minus += 1,
+                Jokers::Juggler(_) => plus += 1,
+                Jokers::Troubadour(_) => plus += 2,
+                Jokers::TurtleBean(_) => plus += turtle_bean_size(j),
+                _ => {}
+            }
+        }
+        let base = (self.config.available + self.vouchers.hand_size_bonus() + plus)
             .min(self.config.available_max)
-            .saturating_sub(2 * stuntmen);
+            .saturating_sub(minus);
         if self.active_boss() == Some(BossBlind::Manacle) {
             base.saturating_sub(1)
         } else {
@@ -285,13 +304,37 @@ impl Game {
     /// Hands per round — Grabber/Nacho Tong add, Hieroglyph subtracts.
     /// Never drops below one; a run with no hands is unplayable.
     pub fn plays_per_round(&self) -> usize {
-        Self::apply_delta(self.config.plays, self.vouchers.hands_delta()).max(1)
+        let jokers: isize = self
+            .jokers
+            .iter()
+            .map(|j| match j {
+                Jokers::Troubadour(_) => -1,
+                Jokers::Burglar(_) => 3,
+                _ => 0,
+            })
+            .sum();
+        Self::apply_delta(self.config.plays, self.vouchers.hands_delta() + jokers).max(1)
     }
 
     /// Discards per round — Wasteful/Recyclomancy add, Petroglyph
     /// subtracts. May legitimately reach zero.
     pub fn discards_per_round(&self) -> usize {
-        Self::apply_delta(self.config.discards, self.vouchers.discards_delta())
+        if self.jokers.iter().any(|j| matches!(j, Jokers::Burglar(_))) {
+            return 0;
+        }
+        let jokers: isize = self
+            .jokers
+            .iter()
+            .map(|j| match j {
+                Jokers::Drunkard(_) => 1,
+                Jokers::MerryAndy(_) => 3,
+                _ => 0,
+            })
+            .sum();
+        Self::apply_delta(
+            self.config.discards,
+            self.vouchers.discards_delta() + jokers,
+        )
     }
 
     /// Interest cap at cash out — Seed Money / Money Tree raise it.
@@ -358,6 +401,11 @@ impl Game {
                 self.consumables.push(planet);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle_round_end_for_test(&mut self) {
+        self.handle_round_end();
     }
 
     pub(crate) fn clear_blind(&mut self) {
@@ -453,12 +501,15 @@ impl Game {
         if self.plays == 0 {
             return Err(GameError::NoRemainingPlays);
         }
+        let first_hand = self.plays >= self.plays_per_round();
         self.plays -= 1;
         let selected = SelectHand::new(self.available.selected());
         let mut best = selected.best_hand_with(self.hand_rules())?;
         if self.has_rule(RuleFlag::Splash) {
             best.hand = SelectHand::new(best.all.clone());
         }
+        let money_before = self.money;
+        self.before_play(&best, first_hand);
         self.before_scoring(&mut best);
         let scored = best.clone();
         let score = self.calc_score(best);
@@ -481,6 +532,8 @@ impl Game {
                 self.destroy_card(card.id);
             }
         }
+        self.consumable_makers(&scored, money_before);
+        self.after_play(&scored, first_hand);
         if clear_blind {
             self.clear_blind();
         }
@@ -492,8 +545,12 @@ impl Game {
         if self.discards() == 0 {
             return Err(GameError::NoRemainingDiscards);
         }
+        let first_discard = self.discards_remaining >= self.discards_per_round();
         self.discards_remaining -= 1;
         let discarded = self.available.selected();
+        if first_discard {
+            self.on_first_discard(&discarded);
+        }
         self.discarded.extend(discarded.iter().copied());
         self.discarded_this_round.extend(discarded.iter().copied());
         self.total_cards_discarded += discarded.len();
@@ -535,6 +592,18 @@ impl Game {
     }
 
     pub(crate) fn destroy_card(&mut self, id: usize) {
+        let card = self.full_deck().into_iter().find(|c| c.id == id);
+        if let Some(c) = card {
+            let glass = c.enhancement == Some(Enhancement::Glass);
+            let face = self.is_face_card(&c);
+            for j in self.jokers.iter_mut() {
+                match j {
+                    Jokers::GlassJoker(_) if glass => j.state_mut().counter += 0.75,
+                    Jokers::Canio(_) if face => j.state_mut().counter += 1.0,
+                    _ => {}
+                }
+            }
+        }
         self.available.remove_by_id(id);
         self.deck.remove_by_id(id);
         self.discarded.retain(|c| c.id != id);
@@ -648,6 +717,51 @@ impl Game {
         j.sell_value() + j.state().extra_value
     }
 
+    pub(crate) fn count_jokers(&self, f: impl Fn(&Jokers) -> bool) -> usize {
+        self.jokers.iter().filter(|j| f(j)).count()
+    }
+
+    /// Add a random Tarot card if there is a consumable slot (Cartomancer, Vagabond, ...).
+    pub(crate) fn create_tarot(&mut self) {
+        if self.consumables.len() >= self.consumable_slots() {
+            return;
+        }
+        let held: Vec<Tarot> = self
+            .consumables
+            .iter()
+            .filter_map(|c| match c {
+                Consumable::Tarot(t) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        let tarot = self.backend.roll_random_tarot(&held);
+        self.consumables.push(tarot);
+    }
+
+    /// Add a random (non-rare) Spectral card if there is a consumable slot.
+    pub(crate) fn create_spectral(&mut self) {
+        if self.consumables.len() >= self.consumable_slots() {
+            return;
+        }
+        let all: Vec<Spectral> = Spectral::iter().filter(|s| !s.is_rare()).collect();
+        let pick = all[self.roll_range(0, all.len() - 1)];
+        self.consumables.push(Consumable::Spectral(pick));
+    }
+
+    fn bump_counters(&mut self, f: impl Fn(&Jokers) -> Option<f32>) {
+        for j in self.jokers.iter_mut() {
+            if let Some(d) = f(j) {
+                j.state_mut().counter += d;
+            }
+        }
+    }
+
+    fn random_card(&mut self) -> Card {
+        let value = self.backend.roll_random_value();
+        let suit = self.backend.roll_random_suit();
+        Card::new(value, suit)
+    }
+
     /// Re-register joker effects after the joker list changed.
     pub fn jokers_changed(&mut self) {
         self.roll_missing_selectors();
@@ -671,7 +785,9 @@ impl Game {
     pub(crate) fn pay_at_cashout(&mut self, joker: &str, dollars: usize) {
         if dollars > 0 {
             self.reward += dollars;
-            self.tracking.round_end_rows.push((joker.to_string(), dollars));
+            self.tracking
+                .round_end_rows
+                .push((joker.to_string(), dollars));
         }
     }
 
@@ -692,7 +808,7 @@ impl Game {
         }
     }
 
-    /// Madness and Ceremonial Dagger act when a blind is selected.
+    /// Madness, Ceremonial Dagger, Marble Joker and Riff-raff act when a blind is selected.
     fn on_blind_selected(&mut self, blind: Blind) {
         for joker in self.jokers.clone() {
             let id = joker.instance_id();
@@ -728,8 +844,127 @@ impl Game {
                     }
                     self.remove_joker(right.instance_id());
                 }
+                Jokers::MarbleJoker(_) => {
+                    let mut stone = self.random_card();
+                    stone.enhancement = Some(Enhancement::Stone);
+                    self.deck.extend(vec![stone]);
+                    self.on_cards_added(1);
+                }
+                Jokers::Cartomancer(_) => self.create_tarot(),
+                Jokers::RiffRaff(_) => {
+                    let room = self.joker_slots().saturating_sub(self.jokers.len());
+                    for _ in 0..room.min(2) {
+                        let held = self.jokers.clone();
+                        let j = self.backend.gen_joker_of_rarity(
+                            self.ante_current as i32,
+                            self.prob_mult,
+                            &held,
+                            Rarity::Common,
+                        );
+                        if j.edition() == Edition::Negative {
+                            self.config.joker_slots =
+                                (self.config.joker_slots + 1).min(self.config.joker_slots_max);
+                        }
+                        self.jokers.push(j);
+                    }
+                    if room > 0 {
+                        self.jokers_changed();
+                    }
+                }
                 _ => {}
             }
+        }
+    }
+
+    /// Certificate: a random card with a random seal joins the first hand of the round.
+    fn on_first_hand_drawn(&mut self) {
+        let certificates = self.count_jokers(|j| matches!(j, Jokers::Certificate(_)));
+        for _ in 0..certificates {
+            const SEALS: [Seal; 4] = [Seal::Gold, Seal::Red, Seal::Blue, Seal::Purple];
+            let mut card = self.random_card();
+            card.seal = Some(SEALS[self.roll_range(0, 3)]);
+            self.available.extend(vec![card]);
+            self.on_cards_added(1);
+        }
+    }
+
+    /// DNA and Space Joker act before the played hand scores.
+    fn before_play(&mut self, best: &MadeHand, first_hand: bool) {
+        for joker in self.jokers.clone() {
+            match joker {
+                Jokers::Dna(_) if first_hand && best.all.len() == 1 => {
+                    let og = best.all[0];
+                    let mut copy = Card::new(og.value, og.suit);
+                    copy.enhancement = og.enhancement;
+                    copy.edition = og.edition;
+                    copy.seal = og.seal;
+                    copy.bonus_chips = og.bonus_chips;
+                    self.available.extend(vec![copy]);
+                    self.on_cards_added(1);
+                }
+                Jokers::SpaceJoker(_) => {
+                    if self.prob_roll(1, 4) {
+                        self.planetarium.level_up(best.rank);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Vagabond, Superposition and Seance make a consumable from the played hand.
+    fn consumable_makers(&mut self, made: &MadeHand, money_before: usize) {
+        let rules = self.hand_rules();
+        let all = SelectHand::new(made.all.clone());
+        for joker in self.jokers.clone() {
+            match joker {
+                Jokers::Vagabond(_) if money_before <= 4 => self.create_tarot(),
+                Jokers::Superposition(_) => {
+                    let ace = made.hand.cards().iter().any(|c| {
+                        c.value == Value::Ace && c.enhancement != Some(Enhancement::Stone)
+                    });
+                    if ace && all.is_straight_with(rules).is_some() {
+                        self.create_tarot();
+                    }
+                }
+                Jokers::Seance(_) if all.is_straight_flush_with(rules).is_some() => {
+                    self.create_spectral()
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Sixth Sense: a lone 6 as the first hand is destroyed and makes a Spectral card.
+    fn after_play(&mut self, best: &MadeHand, first_hand: bool) {
+        let sixth = self.count_jokers(|j| matches!(j, Jokers::SixthSense(_)));
+        if sixth == 0 || !first_hand || best.all.len() != 1 {
+            return;
+        }
+        let card = best.all[0];
+        if card.value != Value::Six
+            || card.enhancement == Some(Enhancement::Stone)
+            || self.is_card_debuffed(&card)
+        {
+            return;
+        }
+        for _ in 0..sixth {
+            self.create_spectral();
+        }
+        self.destroy_card(card.id);
+    }
+
+    /// Burnt Joker: the first discard of the round levels up its poker hand.
+    fn on_first_discard(&mut self, discarded: &[Card]) {
+        let burnt = self.count_jokers(|j| matches!(j, Jokers::BurntJoker(_)));
+        if burnt == 0 || discarded.is_empty() {
+            return;
+        }
+        let Ok(made) = SelectHand::new(discarded.to_vec()).best_hand_with(self.hand_rules()) else {
+            return;
+        };
+        for _ in 0..burnt {
+            self.planetarium.level_up(made.rank);
         }
     }
 
@@ -801,7 +1036,9 @@ impl Game {
                 let suits: Vec<Suit> = Suit::iter()
                     .filter(|s| current != Some(SelectorValue::Suit(*s)))
                     .collect();
-                Some(SelectorValue::Suit(suits[self.roll_range(0, suits.len() - 1)]))
+                Some(SelectorValue::Suit(
+                    suits[self.roll_range(0, suits.len() - 1)],
+                ))
             }
             Jokers::TheIdol(_) => {
                 let cards: Vec<Card> = self
@@ -828,13 +1065,92 @@ impl Game {
                         ) && current != Some(SelectorValue::Hand(*h))
                     })
                     .collect();
-                Some(SelectorValue::Hand(hands[self.roll_range(0, hands.len() - 1)]))
+                Some(SelectorValue::Hand(
+                    hands[self.roll_range(0, hands.len() - 1)],
+                ))
             }
             _ => return,
         };
         if let Some(s) = self.joker_state_mut(id) {
             s.selector = next;
         }
+    }
+
+    /// Optimistic ceiling on the total score this blind can reach: the best single
+    /// hand over the current hand plus `deals` random deals from the full deck
+    /// (every subset of up to 5 cards, scored on a clone), times hands per round.
+    pub fn estimate_blind_ceiling(&self, deals: usize, seed: u64) -> usize {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let size = self.hand_size().max(self.available.cards().len());
+        let mut hands = vec![self.available.cards()];
+        let deck = self.full_deck();
+        for _ in 0..deals {
+            let mut d = deck.clone();
+            d.shuffle(&mut rng);
+            d.truncate(size);
+            hands.push(d);
+        }
+        // Final-hand jokers (Dusk, Acrobat) and Mystic Summit (no discards left)
+        // only fire in those states, so score them as variants too.
+        let has = |f: fn(&Jokers) -> bool| self.jokers.iter().any(f);
+        let last_hand = has(|j| matches!(j, Jokers::Dusk(_) | Jokers::Acrobat(_)));
+        let no_discards = has(|j| matches!(j, Jokers::MysticSummit(_)));
+        let full = self.discards_remaining;
+        let mut variants = vec![(false, full)];
+        if no_discards {
+            variants.push((false, 0));
+        }
+        let (mut best, mut best_last) = (0, 0);
+        for cards in hands.iter().filter(|h| !h.is_empty()) {
+            for &(last, discards) in &variants {
+                best = best.max(self.best_hand_score(cards, last, discards));
+            }
+            if last_hand {
+                for &(_, discards) in &variants {
+                    best_last = best_last.max(self.best_hand_score(cards, true, discards));
+                }
+            }
+        }
+        let plays = self.plays.max(1);
+        best * (plays - 1) + best.max(best_last)
+    }
+
+    /// Highest score any 1-5 card play from `cards` makes (8 highest-chip cards if more).
+    /// `last`: score as the round's final hand; `discards`: discards left meanwhile.
+    fn best_hand_score(&self, cards: &[Card], last: bool, discards: usize) -> usize {
+        let mut pool = cards.to_vec();
+        if pool.len() > 8 {
+            pool.sort_by_key(|c| std::cmp::Reverse(c.chips()));
+            pool.truncate(8);
+        }
+        let mut base = self.clone();
+        base.available.empty();
+        base.available.extend(cards.to_vec());
+        base.action_history.clear();
+        base.discards_remaining = discards;
+        if last {
+            base.plays = 0;
+        } else {
+            base.plays = base.plays.saturating_sub(1).max(1);
+        }
+        let mut best = 0;
+        for k in 1..=5.min(pool.len()) {
+            for subset in pool.iter().copied().combinations(k) {
+                let mut g = base.clone();
+                for c in &subset {
+                    let _ = g.available.select_card(*c);
+                }
+                let Ok(mut made) = SelectHand::new(subset).best_hand_with(g.hand_rules()) else {
+                    continue;
+                };
+                if g.has_rule(RuleFlag::Splash) {
+                    made.hand = SelectHand::new(made.all.clone());
+                }
+                g.before_scoring(&mut made);
+                best = best.max(g.calc_score(made));
+            }
+        }
+        best
     }
 
     pub fn calc_score(&mut self, hand: MadeHand) -> usize {
@@ -875,12 +1191,31 @@ impl Game {
         });
     }
 
+    /// Hiker: each scoring trigger permanently gives the card +5 chips.
+    /// 8 Ball: each scoring trigger of an 8 has a 1 in 4 chance to make a Tarot.
+    fn hiker(&mut self, card: &mut Card) {
+        if card.value == Value::Eight && card.enhancement != Some(Enhancement::Stone) {
+            for _ in 0..self.count_jokers(|j| matches!(j, Jokers::EightBall(_))) {
+                if self.prob_roll(1, 4) {
+                    self.create_tarot();
+                }
+            }
+        }
+        let hikers = self.count_jokers(|j| matches!(j, Jokers::Hiker(_)));
+        if hikers == 0 {
+            return;
+        }
+        card.bonus_chips += 5 * hikers;
+        let bonus = card.bonus_chips;
+        self.mutate_card(card.id, move |c| c.bonus_chips = bonus);
+    }
+
     // Extension point for retrigger (jokers + red seal)
-    fn trigger_count_played(&mut self, card: &Card, is_first: bool) -> usize {
+    fn trigger_count_played(&mut self, card: &Card, pos: usize) -> usize {
         let mut n = if card.seal == Some(Seal::Red) { 2 } else { 1 };
         for e in self.effect_registry.trigger_count_played.clone() {
             if let Effects::TriggerCountPlayed(f) = e {
-                n += f.lock().unwrap()(self, *card, is_first);
+                n += f.lock().unwrap()(self, *card, pos);
             }
         }
         n
@@ -891,7 +1226,7 @@ impl Game {
         let mut n = if card.seal == Some(Seal::Red) { 2 } else { 1 };
         for e in self.effect_registry.trigger_count_held.clone() {
             if let Effects::TriggerCountHeld(f) = e {
-                n += f.lock().unwrap()(self, *card, false);
+                n += f.lock().unwrap()(self, *card, HELD_POS);
             }
         }
         n
@@ -953,24 +1288,30 @@ impl Game {
             }
         }
 
-        // first card in original play order that's actually used in scoring:
-        // either part of the made hand, or a stone kicker (which always scores).
-        // ordinary kickers that never score don't count, even if played first.
+        // scoring cards in original play order: part of the made hand, or a stone
+        // kicker (which always scores). Ordinary kickers never score and don't count.
         let hand_ids: Vec<usize> = hand.hand.cards().iter().map(|c| c.id).collect();
-        let first_played_id = hand
+        let scoring_order: Vec<usize> = hand
             .all
             .iter()
-            .find(|c| hand_ids.contains(&c.id) || c.enhancement == Some(Enhancement::Stone))
-            .map(|c| c.id);
+            .filter(|c| hand_ids.contains(&c.id) || c.enhancement == Some(Enhancement::Stone))
+            .map(|c| c.id)
+            .collect();
+        let pos_of = |id: usize| {
+            scoring_order
+                .iter()
+                .position(|x| *x == id)
+                .unwrap_or(HELD_POS)
+        };
 
         // per-scored-card, rank chips, enhancements, editions
-        for card in hand.hand.cards() {
+        for mut card in hand.hand.cards() {
             if self.is_card_debuffed(&card) {
                 self.boss_triggered_this_hand = true;
                 continue;
             }
-            let is_first = Some(card.id) == first_played_id;
-            for trig in 0..self.trigger_count_played(&card, is_first) {
+            let pos = pos_of(card.id);
+            for trig in 0..self.trigger_count_played(&card, pos) {
                 let chips_before = self.chips;
                 let mult_before = self.mult;
 
@@ -1007,6 +1348,7 @@ impl Game {
                 if card.seal == Some(Seal::Gold) {
                     self.money += 3;
                 }
+                self.hiker(&mut card);
 
                 self.record_step(
                     &mut trace,
@@ -1021,20 +1363,22 @@ impl Game {
         // stone cards always score +50 chips, even as kickers outside the played
         // hand's own scoring subset.
         // still subject to the same retrigger rules as any other played card.
-        for card in &hand.all {
+        for card in hand.all.clone() {
+            let mut card = card;
             if card.enhancement == Some(Enhancement::Stone) {
-                if self.is_card_debuffed(card) {
+                if self.is_card_debuffed(&card) {
                     self.boss_triggered_this_hand = true;
                     continue;
                 }
-                let is_first = Some(card.id) == first_played_id;
-                for trig in 0..self.trigger_count_played(card, is_first) {
+                let pos = pos_of(card.id);
+                for trig in 0..self.trigger_count_played(&card, pos) {
                     let chips_before = self.chips;
                     let mult_before = self.mult;
-                    self.chips += 50;
+                    self.chips += 50 + card.bonus_chips;
+                    self.hiker(&mut card);
                     self.record_step(
                         &mut trace,
-                        ScoreSource::StoneKicker(*card),
+                        ScoreSource::StoneKicker(card),
                         chips_before,
                         mult_before,
                         trig > 0,
@@ -1172,6 +1516,9 @@ impl Game {
         if interest > interest_max {
             interest = interest_max
         }
+        // To the Moon: +$1 more per $5 increment, same cap on increments
+        let moons = self.count_jokers(|j| matches!(j, Jokers::ToTheMoon(_)));
+        interest *= 1 + moons;
         let base = blind.reward();
         let hand_bonus = self.plays * self.config.money_per_hand;
         let reward = base + interest + hand_bonus;
@@ -1250,6 +1597,7 @@ impl Game {
         }
         self.money -= self.reroll_cost;
         self.reroll_cost += 1;
+        self.bump_counters(|j| matches!(j, Jokers::FlashCard(_)).then_some(2.0));
         let planetarium = self.planetarium.clone();
         let mut held = self.consumables.clone();
         held.extend(self.shop.consumables.clone());
@@ -1272,6 +1620,7 @@ impl Game {
         }
         self.money += self.joker_sell_value(&self.jokers[idx]);
         let sold = self.jokers.remove(idx);
+        self.bump_counters(|j| matches!(j, Jokers::Campfire(_)).then_some(0.25));
         for e in sold.effects(self) {
             if let Effects::OnSell(f) = e {
                 f.lock().unwrap()(self);
@@ -1304,6 +1653,7 @@ impl Game {
         }
         self.money += self.consumables[idx].sell_value();
         self.consumables.remove(idx);
+        self.bump_counters(|j| matches!(j, Jokers::Campfire(_)).then_some(0.25));
         Ok(())
     }
 
@@ -1548,6 +1898,11 @@ impl Game {
         }
         self.shop.buy_pack(&pack)?;
         self.money -= self.price(pack.cost());
+        for _ in 0..self.count_jokers(|j| matches!(j, Jokers::Hallucination(_))) {
+            if self.prob_roll(1, 2) {
+                self.create_tarot();
+            }
+        }
 
         // Arcana/Spectral packs draw a hand for the player to apply targeted
         // tarots/spectrals against
@@ -1643,6 +1998,7 @@ impl Game {
         if self.stage != Stage::PackOpen() {
             return Err(GameError::InvalidStage);
         }
+        self.bump_counters(|j| matches!(j, Jokers::RedCard(_)).then_some(3.0));
         self.finish_pack();
         Ok(())
     }
@@ -1686,6 +2042,7 @@ impl Game {
         self.plays = self.plays_per_round();
         self.discards_remaining = self.discards_per_round();
         self.deal();
+        self.on_first_hand_drawn();
         Ok(())
     }
 
@@ -3358,8 +3715,8 @@ mod tests {
     #[test]
     fn test_hanging_chad_retriggers_first_played_card() {
         use crate::joker::*;
-        // [Ace, Stone], Ace first -> Ace retriggers 3x, stone kicker only 1x.
-        // (5 + 11*3 + 50) * 1 = 88
+        // [Ace, Stone]: 1st and 2nd scoring cards each retrigger once.
+        // (5 + 11*2 + 50*2) * 1 = 127
         let mut g = Game::default();
         g.jokers.push(Jokers::HangingChad(HangingChad::default()));
         let jokers = g.jokers.clone();
@@ -3368,15 +3725,14 @@ mod tests {
         let mut stone = Card::new(Value::Two, Suit::Diamond);
         stone.enhancement = Some(Enhancement::Stone);
         let hand = SelectHand::new(vec![ace, stone]).best_hand().unwrap();
-        assert_eq!(g.calc_score(hand), 88);
+        assert_eq!(g.calc_score(hand), 127);
     }
 
     #[test]
     fn test_hanging_chad_stone_kicker_competes_for_first() {
         use crate::joker::*;
-        // Same cards as above, stone selected first this time -> the stone
-        // kicker gets HangingChad's retrigger instead of the Ace.
-        // (5 + 11 + 50*3) * 1 = 166
+        // Stone kicker played first counts as a scoring position too.
+        // (5 + 50*2 + 11*2) * 1 = 127
         let mut g = Game::default();
         g.jokers.push(Jokers::HangingChad(HangingChad::default()));
         let jokers = g.jokers.clone();
@@ -3385,7 +3741,7 @@ mod tests {
         stone.enhancement = Some(Enhancement::Stone);
         let ace = Card::new(Value::Ace, Suit::Heart);
         let hand = SelectHand::new(vec![stone, ace]).best_hand().unwrap();
-        assert_eq!(g.calc_score(hand), 166);
+        assert_eq!(g.calc_score(hand), 127);
     }
 
     #[test]

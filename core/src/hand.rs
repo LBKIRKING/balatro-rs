@@ -364,7 +364,9 @@ impl SelectHand {
             let v = c.value as usize + 2;
             chain.contains(&v) || (c.value == Value::Ace && chain.contains(&1))
         };
-        Some(SelectHand::new(self.0.iter().filter(|c| in_chain(c)).cloned().collect()))
+        Some(SelectHand::new(
+            self.0.iter().filter(|c| in_chain(c)).cloned().collect(),
+        ))
     }
 
     /// Wilds fill any suit; Smeared merges Hearts/Diamonds and Spades/Clubs.
@@ -389,7 +391,10 @@ impl SelectHand {
             .iter()
             .filter(|c| c.enhancement != Some(Enhancement::Wild))
         {
-            suit_groups.entry(rules.suit_group(card.suit)).or_default().push(*card);
+            suit_groups
+                .entry(rules.suit_group(card.suit))
+                .or_default()
+                .push(*card);
         }
         let (_, group) = suit_groups.into_iter().find(|(_, v)| v.len() >= needed)?;
         Some(SelectHand::new(
