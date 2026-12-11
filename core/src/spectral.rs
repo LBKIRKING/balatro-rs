@@ -274,7 +274,12 @@ mod tests {
         g.available.extend(vec![card]);
         g.available.select_card(card).unwrap();
         Spectral::Talisman.apply(&mut g).unwrap();
-        let updated = g.available.cards().into_iter().find(|c| c.id == card.id).unwrap();
+        let updated = g
+            .available
+            .cards()
+            .into_iter()
+            .find(|c| c.id == card.id)
+            .unwrap();
         assert_eq!(updated.seal, Some(Seal::Gold));
     }
 
@@ -285,7 +290,12 @@ mod tests {
         g.available.extend(vec![card]);
         g.available.select_card(card).unwrap();
         Spectral::DejaVu.apply(&mut g).unwrap();
-        let updated = g.available.cards().into_iter().find(|c| c.id == card.id).unwrap();
+        let updated = g
+            .available
+            .cards()
+            .into_iter()
+            .find(|c| c.id == card.id)
+            .unwrap();
         assert_eq!(updated.seal, Some(Seal::Red));
     }
 
@@ -296,7 +306,12 @@ mod tests {
         g.available.extend(vec![card]);
         g.available.select_card(card).unwrap();
         Spectral::Trance.apply(&mut g).unwrap();
-        let updated = g.available.cards().into_iter().find(|c| c.id == card.id).unwrap();
+        let updated = g
+            .available
+            .cards()
+            .into_iter()
+            .find(|c| c.id == card.id)
+            .unwrap();
         assert_eq!(updated.seal, Some(Seal::Blue));
     }
 
@@ -307,7 +322,12 @@ mod tests {
         g.available.extend(vec![card]);
         g.available.select_card(card).unwrap();
         Spectral::Medium.apply(&mut g).unwrap();
-        let updated = g.available.cards().into_iter().find(|c| c.id == card.id).unwrap();
+        let updated = g
+            .available
+            .cards()
+            .into_iter()
+            .find(|c| c.id == card.id)
+            .unwrap();
         assert_eq!(updated.seal, Some(Seal::Purple));
     }
 
@@ -320,7 +340,12 @@ mod tests {
             g.available.extend(vec![card]);
             g.available.select_card(card).unwrap();
             Spectral::Aura.apply(&mut g).unwrap();
-            let updated = g.available.cards().into_iter().find(|c| c.id == card.id).unwrap();
+            let updated = g
+                .available
+                .cards()
+                .into_iter()
+                .find(|c| c.id == card.id)
+                .unwrap();
             assert!(matches!(
                 updated.edition,
                 Edition::Foil | Edition::Holographic | Edition::Polychrome
@@ -424,7 +449,8 @@ mod tests {
     #[test]
     fn test_incantation_destroys_one_adds_four_enhanced_numbered_cards() {
         let mut g = game_in_blind();
-        g.available.extend(vec![Card::new(Value::King, Suit::Heart)]);
+        g.available
+            .extend(vec![Card::new(Value::King, Suit::Heart)]);
         Spectral::Incantation.apply(&mut g).unwrap();
         let cards = g.available.cards();
         assert_eq!(cards.len(), 4);

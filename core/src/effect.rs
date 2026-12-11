@@ -8,13 +8,21 @@ use std::sync::{Arc, Mutex};
 type GameHandFn = Arc<Mutex<dyn Fn(&mut Game, MadeHand) + Send + 'static>>;
 type GameFn = Arc<Mutex<dyn Fn(&mut Game) + Send + 'static>>;
 type GameModifyFn = Arc<Mutex<dyn Fn(&mut Game, &mut MadeHand) + Send + 'static>>;
-type CardTriggerFn = Arc<Mutex<dyn Fn(&mut Game, Card, bool) -> usize + Send + 'static>>;
+// usize: the card's position among scoring cards in play order (HELD_POS for held cards).
+type CardTriggerFn = Arc<Mutex<dyn Fn(&mut Game, Card, usize) -> usize + Send + 'static>>;
+pub const HELD_POS: usize = usize::MAX;
 
 // A joker's mere presence flips a named rule used elsewhere in scoring/hand
 // evaluation, rather than contributing a chip/mult delta at a specific hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RuleFlag {
     AllCardsAreFace,
+    FourFingers,
+    Shortcut,
+    Smeared,
+    Splash,
+    Showman,
+    DoubleProbabilities,
 }
 
 #[derive(Debug, Clone)]

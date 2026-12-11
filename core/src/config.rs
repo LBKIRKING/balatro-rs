@@ -68,6 +68,9 @@ pub struct Config {
     pub discarded_max: usize,
     pub seed: Option<u64>,
     pub seed_str: Option<String>,
+    /// Keep +Mult jokers left of xMult jokers whenever the jokers change (house rule).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub order_jokers: bool,
     pub rng_mode: RngMode,
 }
 
@@ -99,6 +102,7 @@ impl Config {
             discarded_max: DEFAULT_DISCARDED_MAX,
             seed: None,
             seed_str: None,
+            order_jokers: false,
             rng_mode: RngMode::default(),
         }
     }

@@ -51,6 +51,66 @@ pub(crate) fn roll_discard_selector<R: Rng + ?Sized>(rng: &mut R, j: &mut Jokers
     }
 }
 
+fn on_score(f: impl Fn(&mut Game, MadeHand) + Send + 'static) -> Effects {
+    Effects::OnScore(Arc::new(Mutex::new(f)))
+}
+
+fn on_discard(f: impl Fn(&mut Game, MadeHand) + Send + 'static) -> Effects {
+    Effects::OnDiscard(Arc::new(Mutex::new(f)))
+}
+
+fn on_round_end(f: impl Fn(&mut Game) + Send + 'static) -> Effects {
+    Effects::OnRoundEnd(Arc::new(Mutex::new(f)))
+}
+
+fn xmult(g: &mut Game, x: f64) {
+    g.mult = (g.mult as f64 * x) as usize;
+}
+
+fn counter(g: &mut Game, id: usize) -> f32 {
+    g.joker_state_mut(id).map(|s| s.counter).unwrap_or(0.0)
+}
+
+fn add_counter(g: &mut Game, id: usize, delta: f32) -> f32 {
+    match g.joker_state_mut(id) {
+        Some(s) => {
+            s.counter += delta;
+            s.counter
+        }
+        None => 0.0,
+    }
+}
+
+/// Scoring cards that aren't debuffed.
+fn scoring(g: &Game, hand: &MadeHand) -> Vec<Card> {
+    g.non_debuffed(hand.hand.cards().iter())
+}
+
+/// Suits present among `cards`, Wild cards filling missing suits last (Seeing Double, Flower Pot).
+fn suits_present(g: &Game, cards: &[Card]) -> Vec<Suit> {
+    let mut found: Vec<Suit> = Vec::new();
+    let mut wilds = 0;
+    for c in cards {
+        if c.enhancement == Some(Enhancement::Wild) {
+            wilds += 1;
+            continue;
+        }
+        for suit in [Suit::Club, Suit::Spade, Suit::Heart, Suit::Diamond] {
+            if g.suit_is(c, suit) && !found.contains(&suit) {
+                found.push(suit);
+                break;
+            }
+        }
+    }
+    for suit in [Suit::Club, Suit::Spade, Suit::Heart, Suit::Diamond] {
+        if wilds > 0 && !found.contains(&suit) {
+            found.push(suit);
+            wilds -= 1;
+        }
+    }
+    found
+}
+
 /// `balatro_types::Jokers` already supplies all static joker data
 /// (name/rarity/cost/desc/category/etc.) as inherent methods.
 /// The one thing that can't live there is game behavior.
@@ -77,7 +137,7 @@ impl JokerEffects for Jokers {
                     let diamonds = g
                         .non_debuffed(hand.hand.cards().iter())
                         .iter()
-                        .filter(|c| c.matches_suit(Suit::Diamond))
+                        .filter(|c| g.suit_is(c, Suit::Diamond))
                         .count();
                     g.mult += diamonds * 3
                 }
@@ -88,7 +148,7 @@ impl JokerEffects for Jokers {
                     let hearts = g
                         .non_debuffed(hand.hand.cards().iter())
                         .iter()
-                        .filter(|c| c.matches_suit(Suit::Heart))
+                        .filter(|c| g.suit_is(c, Suit::Heart))
                         .count();
                     g.mult += hearts * 3
                 }
@@ -99,7 +159,7 @@ impl JokerEffects for Jokers {
                     let spades = g
                         .non_debuffed(hand.hand.cards().iter())
                         .iter()
-                        .filter(|c| c.matches_suit(Suit::Spade))
+                        .filter(|c| g.suit_is(c, Suit::Spade))
                         .count();
                     g.mult += spades * 3
                 }
@@ -110,7 +170,7 @@ impl JokerEffects for Jokers {
                     let clubs = g
                         .non_debuffed(hand.hand.cards().iter())
                         .iter()
-                        .filter(|c| c.matches_suit(Suit::Club))
+                        .filter(|c| g.suit_is(c, Suit::Club))
                         .count();
                     g.mult += clubs * 3
                 }
@@ -387,8 +447,9 @@ impl JokerEffects for Jokers {
                 vec![Effects::OnScore(Arc::new(Mutex::new(apply)))]
             }
             Self::FacelessJoker(_) => {
-                fn apply(g: &mut Game, _hand: MadeHand) {
-                    if _hand.all.len() >= 5 {
+                fn apply(g: &mut Game, hand: MadeHand) {
+                    let faces = hand.all.iter().filter(|c| g.is_face_card(c)).count();
+                    if faces >= 3 {
                         g.money += 5;
                     }
                 }
@@ -509,7 +570,7 @@ impl JokerEffects for Jokers {
             Self::RoughGem(_) => {
                 fn apply(g: &mut Game, _hand: MadeHand) {
                     for card in g.non_debuffed(_hand.hand.cards().iter()) {
-                        if card.matches_suit(Suit::Diamond) {
+                        if g.suit_is(&card, Suit::Diamond) {
                             g.money += 1;
                         }
                     }
@@ -519,7 +580,7 @@ impl JokerEffects for Jokers {
             Self::Bloodstone(_) => {
                 fn apply(g: &mut Game, _hand: MadeHand) {
                     for card in g.non_debuffed(_hand.hand.cards().iter()) {
-                        if card.matches_suit(Suit::Heart) && g.prob_roll(1, 2) {
+                        if g.suit_is(&card, Suit::Heart) && g.prob_roll(1, 2) {
                             g.mult += g.mult / 2;
                         }
                     }
@@ -529,7 +590,7 @@ impl JokerEffects for Jokers {
             Self::Arrowhead(_) => {
                 fn apply(g: &mut Game, hand: MadeHand) {
                     for card in g.non_debuffed(hand.hand.cards().iter()) {
-                        if card.matches_suit(Suit::Spade) {
+                        if g.suit_is(&card, Suit::Spade) {
                             g.chips += 50;
                         }
                     }
@@ -539,7 +600,7 @@ impl JokerEffects for Jokers {
             Self::OnyxAgate(_) => {
                 fn apply(g: &mut Game, hand: MadeHand) {
                     for card in g.non_debuffed(hand.hand.cards().iter()) {
-                        if card.matches_suit(Suit::Club) {
+                        if g.suit_is(&card, Suit::Club) {
                             g.mult += 7;
                         }
                     }
@@ -657,7 +718,7 @@ impl JokerEffects for Jokers {
                 vec![Effects::OnScore(Arc::new(Mutex::new(apply)))]
             }
             Self::Dusk(_) => {
-                fn extra(g: &mut Game, _card: Card, _is_first: bool) -> usize {
+                fn extra(g: &mut Game, _card: Card, _pos: usize) -> usize {
                     if g.plays == 0 {
                         1
                     } else {
@@ -667,7 +728,7 @@ impl JokerEffects for Jokers {
                 vec![Effects::TriggerCountPlayed(Arc::new(Mutex::new(extra)))]
             }
             Self::Hack(_) => {
-                fn extra(_g: &mut Game, card: Card, _is_first: bool) -> usize {
+                fn extra(_g: &mut Game, card: Card, _pos: usize) -> usize {
                     if matches!(
                         card.value,
                         Value::Two | Value::Three | Value::Four | Value::Five
@@ -680,7 +741,7 @@ impl JokerEffects for Jokers {
                 vec![Effects::TriggerCountPlayed(Arc::new(Mutex::new(extra)))]
             }
             Self::SockAndBuskin(_) => {
-                fn extra(g: &mut Game, card: Card, _is_first: bool) -> usize {
+                fn extra(g: &mut Game, card: Card, _pos: usize) -> usize {
                     if g.is_face_card(&card) {
                         1
                     } else {
@@ -690,17 +751,14 @@ impl JokerEffects for Jokers {
                 vec![Effects::TriggerCountPlayed(Arc::new(Mutex::new(extra)))]
             }
             Self::HangingChad(_) => {
-                fn extra(_g: &mut Game, _card: Card, is_first: bool) -> usize {
-                    if is_first {
-                        2
-                    } else {
-                        0
-                    }
+                // House rule: retrigger the 1st and 2nd scoring cards once each.
+                fn extra(_g: &mut Game, _card: Card, pos: usize) -> usize {
+                    usize::from(pos < 2)
                 }
                 vec![Effects::TriggerCountPlayed(Arc::new(Mutex::new(extra)))]
             }
             Self::Mime(_) => {
-                fn extra(_g: &mut Game, _card: Card, _is_first: bool) -> usize {
+                fn extra(_g: &mut Game, _card: Card, _pos: usize) -> usize {
                     1
                 }
                 vec![Effects::TriggerCountHeld(Arc::new(Mutex::new(extra)))]
@@ -711,7 +769,7 @@ impl JokerEffects for Jokers {
                 // (discard_selected decrements before invoking OnDiscard).
                 fn apply(g: &mut Game, hand: MadeHand) {
                     if hand.all.len() == 1
-                        && g.discards_remaining == g.config.discards.saturating_sub(1)
+                        && g.discards_remaining == g.discards_per_round().saturating_sub(1)
                     {
                         g.destroy_card(hand.all[0].id);
                         g.money += 3;
@@ -723,8 +781,8 @@ impl JokerEffects for Jokers {
                 // config.plays/config.discards - remaining == used this
                 // round, both already reset to config values in clear_blind.
                 fn apply(g: &mut Game, _hand: MadeHand) {
-                    let hands_played = g.config.plays - g.plays;
-                    let discards_used = g.config.discards - g.discards_remaining;
+                    let hands_played = g.plays_per_round().saturating_sub(g.plays);
+                    let discards_used = g.discards_per_round().saturating_sub(g.discards_remaining);
                     let delta = hands_played as i64 - discards_used as i64;
                     g.mult = (g.mult as i64 + delta).max(0) as usize;
                 }
@@ -762,7 +820,7 @@ impl JokerEffects for Jokers {
                     let count = g
                         .non_debuffed(g.discarded_this_round.iter())
                         .iter()
-                        .filter(|c| c.matches_suit(suit))
+                        .filter(|c| g.suit_is(c, suit))
                         .count();
                     g.chips += count * 3;
                 };
@@ -799,6 +857,345 @@ impl JokerEffects for Jokers {
                 }
                 vec![Effects::OnScore(Arc::new(Mutex::new(apply)))]
             }
+            // ---- money
+            Self::ToDoList(j) => {
+                let id = j.instance_id;
+                vec![on_score(move |g: &mut Game, hand: MadeHand| {
+                    let rank = if hand.rank == HandRank::RoyalFlush {
+                        HandRank::StraightFlush
+                    } else {
+                        hand.rank
+                    };
+                    let target = g.joker_state_mut(id).and_then(|s| s.selector);
+                    if target == Some(SelectorValue::Hand(rank)) {
+                        g.money += 4;
+                    }
+                })]
+            }
+            Self::DelayedGratification(_) => vec![on_round_end(|g: &mut Game| {
+                let full = g.discards_per_round();
+                if g.discards_remaining == full {
+                    g.pay_at_cashout("DelayedGratification", 2 * full);
+                }
+            })],
+            Self::GoldenJoker(_) => vec![on_round_end(|g: &mut Game| {
+                g.pay_at_cashout("GoldenJoker", 4);
+            })],
+            Self::Cloud9(_) => vec![on_round_end(|g: &mut Game| {
+                let nines = g
+                    .full_deck()
+                    .iter()
+                    .filter(|c| c.value == Value::Nine && c.enhancement != Some(Enhancement::Stone))
+                    .count();
+                g.pay_at_cashout("Cloud9", nines);
+            })],
+            Self::Rocket(j) => {
+                let id = j.instance_id;
+                vec![on_round_end(move |g: &mut Game| {
+                    // blind is None right after a boss is beaten (the ante has moved on)
+                    if g.blind.is_none() {
+                        add_counter(g, id, 2.0);
+                    }
+                    let dollars = 1 + counter(g, id) as usize;
+                    g.pay_at_cashout("Rocket", dollars);
+                })]
+            }
+            Self::Satellite(_) => vec![on_round_end(|g: &mut Game| {
+                let mut unique = g.tracking.planets_used.clone();
+                unique.sort_by_key(|p| *p as usize);
+                unique.dedup();
+                g.pay_at_cashout("Satellite", unique.len());
+            })],
+            Self::Egg(j) => {
+                let id = j.instance_id;
+                vec![on_round_end(move |g: &mut Game| {
+                    if let Some(s) = g.joker_state_mut(id) {
+                        s.extra_value += 3;
+                    }
+                })]
+            }
+            Self::GiftCard(_) => vec![on_round_end(|g: &mut Game| {
+                for j in g.jokers.iter_mut() {
+                    j.state_mut().extra_value += 1;
+                }
+            })],
+
+            // ---- conditional scoring
+            Self::Blackboard(_) => vec![on_score(|g: &mut Game, _hand: MadeHand| {
+                let held = g.available.not_selected();
+                if held
+                    .iter()
+                    .all(|c| g.suit_is(c, Suit::Spade) || g.suit_is(c, Suit::Club))
+                {
+                    xmult(g, 3.0);
+                }
+            })],
+            Self::Bootstraps(_) => vec![on_score(|g: &mut Game, _hand: MadeHand| {
+                g.mult += 2 * (g.money / 5);
+            })],
+            Self::SeeingDouble(_) => vec![on_score(|g: &mut Game, hand: MadeHand| {
+                let cards = scoring(g, &hand);
+                let suits = suits_present(g, &cards);
+                if suits.contains(&Suit::Club) && suits.iter().any(|s| *s != Suit::Club) {
+                    xmult(g, 2.0);
+                }
+            })],
+            Self::FlowerPot(_) => vec![on_score(|g: &mut Game, hand: MadeHand| {
+                let cards = scoring(g, &hand);
+                if suits_present(g, &cards).len() == 4 {
+                    xmult(g, 3.0);
+                }
+            })],
+            Self::Stuntman(_) => vec![on_score(|g: &mut Game, _hand: MadeHand| {
+                g.chips += 250;
+            })],
+            Self::Swashbuckler(j) => {
+                let id = j.instance_id;
+                vec![on_score(move |g: &mut Game, _hand: MadeHand| {
+                    let total: usize = g
+                        .jokers
+                        .iter()
+                        .filter(|j| j.instance_id() != id)
+                        .map(|j| g.joker_sell_value(j))
+                        .sum();
+                    g.mult += total;
+                })]
+            }
+            Self::Misprint(_) => vec![on_score(|g: &mut Game, _hand: MadeHand| {
+                g.mult += g.roll_range(0, 23);
+            })],
+            Self::AncientJoker(j) => {
+                let id = j.instance_id;
+                vec![on_score(move |g: &mut Game, hand: MadeHand| {
+                    let Some(SelectorValue::Suit(suit)) =
+                        g.joker_state_mut(id).and_then(|s| s.selector)
+                    else {
+                        return;
+                    };
+                    for c in scoring(g, &hand) {
+                        if g.suit_is(&c, suit) {
+                            xmult(g, 1.5);
+                        }
+                    }
+                })]
+            }
+            Self::TheIdol(j) => {
+                let id = j.instance_id;
+                vec![on_score(move |g: &mut Game, hand: MadeHand| {
+                    let Some(SelectorValue::Card(value, suit)) =
+                        g.joker_state_mut(id).and_then(|s| s.selector)
+                    else {
+                        return;
+                    };
+                    for c in scoring(g, &hand) {
+                        if c.value == value
+                            && c.enhancement != Some(Enhancement::Stone)
+                            && g.suit_is(&c, suit)
+                        {
+                            xmult(g, 2.0);
+                        }
+                    }
+                })]
+            }
+            Self::Cavendish(j) => {
+                let id = j.instance_id;
+                vec![
+                    on_score(|g: &mut Game, _hand: MadeHand| xmult(g, 3.0)),
+                    on_round_end(move |g: &mut Game| {
+                        if g.prob_roll(1, 1000) {
+                            g.remove_joker(id);
+                        }
+                    }),
+                ]
+            }
+            Self::GrosMichel(j) => {
+                let id = j.instance_id;
+                vec![
+                    on_score(|g: &mut Game, _hand: MadeHand| g.mult += 15),
+                    on_round_end(move |g: &mut Game| {
+                        if g.prob_roll(1, 6) {
+                            g.remove_joker(id);
+                        }
+                    }),
+                ]
+            }
+            Self::Triboulet(_) => vec![on_score(|g: &mut Game, hand: MadeHand| {
+                for c in scoring(g, &hand) {
+                    if matches!(c.value, Value::King | Value::Queen)
+                        && c.enhancement != Some(Enhancement::Stone)
+                    {
+                        xmult(g, 2.0);
+                    }
+                }
+            })],
+            Self::Throwback(_) => vec![on_score(|g: &mut Game, _hand: MadeHand| {
+                let x = 1.0 + 0.25 * g.tracking.blinds_skipped as f64;
+                xmult(g, x);
+            })],
+
+            // ---- scaling
+            Self::Ramen(j) => {
+                let id = j.instance_id;
+                vec![
+                    on_score(move |g: &mut Game, _hand: MadeHand| {
+                        let x = 2.0 - counter(g, id) as f64;
+                        xmult(g, x);
+                    }),
+                    on_discard(move |g: &mut Game, hand: MadeHand| {
+                        let lost = add_counter(g, id, 0.01 * hand.all.len() as f32);
+                        if 2.0 - lost <= 1.0 + 1e-4 {
+                            g.remove_joker(id);
+                        }
+                    }),
+                ]
+            }
+            Self::IceCream(j) => {
+                let id = j.instance_id;
+                vec![on_score(move |g: &mut Game, _hand: MadeHand| {
+                    let chips = 100usize.saturating_sub(counter(g, id) as usize);
+                    g.chips += chips;
+                    if chips <= 5 {
+                        g.remove_joker(id);
+                    } else {
+                        add_counter(g, id, 5.0);
+                    }
+                })]
+            }
+            Self::Popcorn(j) => {
+                let id = j.instance_id;
+                vec![
+                    on_score(move |g: &mut Game, _hand: MadeHand| {
+                        g.mult += 20usize.saturating_sub(counter(g, id) as usize);
+                    }),
+                    on_round_end(move |g: &mut Game| {
+                        if 20.0 - counter(g, id) <= 4.0 {
+                            g.remove_joker(id);
+                        } else {
+                            add_counter(g, id, 4.0);
+                        }
+                    }),
+                ]
+            }
+            Self::Runner(j) => {
+                let id = j.instance_id;
+                vec![on_score(move |g: &mut Game, hand: MadeHand| {
+                    let has_straight = SelectHand::new(hand.all.clone())
+                        .is_straight_with(g.hand_rules())
+                        .is_some();
+                    let chips = if has_straight {
+                        add_counter(g, id, 15.0)
+                    } else {
+                        counter(g, id)
+                    };
+                    g.chips += chips as usize;
+                })]
+            }
+            Self::SquareJoker(j) => {
+                let id = j.instance_id;
+                vec![on_score(move |g: &mut Game, hand: MadeHand| {
+                    let chips = if hand.all.len() == 4 {
+                        add_counter(g, id, 4.0)
+                    } else {
+                        counter(g, id)
+                    };
+                    g.chips += chips as usize;
+                })]
+            }
+            Self::LuckyCat(j) => {
+                let id = j.instance_id;
+                vec![on_score(move |g: &mut Game, _hand: MadeHand| {
+                    let hits = g.tracking.lucky_triggers_this_hand as f32;
+                    let x = 1.0 + add_counter(g, id, 0.25 * hits) as f64;
+                    xmult(g, x);
+                })]
+            }
+            Self::Constellation(_)
+            | Self::Hologram(_)
+            | Self::Madness(_)
+            | Self::Vampire(_)
+            | Self::GlassJoker(_)
+            | Self::Canio(_) => {
+                // counter grows elsewhere in Game (planets, cards added, blind select, before scoring,
+                // glass / face cards destroyed)
+                let id = self.instance_id();
+                vec![on_score(move |g: &mut Game, _hand: MadeHand| {
+                    let x = 1.0 + counter(g, id) as f64;
+                    xmult(g, x);
+                })]
+            }
+            Self::CeremonialDagger(j) => {
+                let id = j.instance_id;
+                vec![on_score(move |g: &mut Game, _hand: MadeHand| {
+                    g.mult += counter(g, id) as usize;
+                })]
+            }
+
+            // ---- rules
+            Self::FourFingers(_) => vec![Effects::RuleFlag(RuleFlag::FourFingers)],
+            Self::Shortcut(_) => vec![Effects::RuleFlag(RuleFlag::Shortcut)],
+            Self::SmearedJoker(_) => vec![Effects::RuleFlag(RuleFlag::Smeared)],
+            Self::Splash(_) => vec![Effects::RuleFlag(RuleFlag::Splash)],
+            Self::Showman(_) => vec![Effects::RuleFlag(RuleFlag::Showman)],
+            Self::OopsAllSixes(_) => vec![Effects::RuleFlag(RuleFlag::DoubleProbabilities)],
+            Self::FortuneTeller(_) => vec![on_score(|g: &mut Game, _hand: MadeHand| {
+                g.mult += g.tracking.tarots_used;
+            })],
+            Self::RedCard(_) | Self::FlashCard(_) => {
+                let id = self.instance_id();
+                vec![on_score(move |g: &mut Game, _hand: MadeHand| {
+                    g.mult += counter(g, id) as usize;
+                })]
+            }
+            Self::Campfire(j) => {
+                let id = j.instance_id;
+                vec![
+                    on_score(move |g: &mut Game, _hand: MadeHand| {
+                        let x = 1.0 + counter(g, id) as f64;
+                        xmult(g, x);
+                    }),
+                    // blind is None right after a boss is beaten (the ante has moved on)
+                    on_round_end(move |g: &mut Game| {
+                        if g.blind.is_none() {
+                            if let Some(s) = g.joker_state_mut(id) {
+                                s.counter = 0.0;
+                            }
+                        }
+                    }),
+                ]
+            }
+            Self::LoyaltyCard(j) => {
+                let id = j.instance_id;
+                vec![on_score(move |g: &mut Game, _hand: MadeHand| {
+                    let played = add_counter(g, id, 1.0) as usize;
+                    if played.is_multiple_of(6) {
+                        xmult(g, 4.0);
+                    }
+                })]
+            }
+            Self::TurtleBean(j) => {
+                let id = j.instance_id;
+                vec![on_round_end(move |g: &mut Game| {
+                    let left = crate::game::TURTLE_BEAN_SIZE as f32 - add_counter(g, id, 1.0);
+                    if left <= 0.0 {
+                        g.remove_joker(id);
+                    }
+                })]
+            }
+            Self::Seltzer(j) => {
+                let id = j.instance_id;
+                fn retrigger(_g: &mut Game, _card: Card, _pos: usize) -> usize {
+                    1
+                }
+                vec![
+                    Effects::TriggerCountPlayed(Arc::new(Mutex::new(retrigger))),
+                    on_score(move |g: &mut Game, _hand: MadeHand| {
+                        // House rule: 8 hands instead of 10.
+                        if add_counter(g, id, 1.0) >= 8.0 {
+                            g.remove_joker(id);
+                        }
+                    }),
+                ]
+            }
             _ => vec![],
         }
     }
@@ -806,7 +1203,46 @@ impl JokerEffects for Jokers {
     fn is_implemented(&self) -> bool {
         matches!(
             self,
-            Self::TheJoker(_)
+            Self::ToDoList(_)
+                | Self::DelayedGratification(_)
+                | Self::GoldenJoker(_)
+                | Self::Cloud9(_)
+                | Self::Rocket(_)
+                | Self::Satellite(_)
+                | Self::Egg(_)
+                | Self::GiftCard(_)
+                | Self::Blackboard(_)
+                | Self::Bootstraps(_)
+                | Self::SeeingDouble(_)
+                | Self::FlowerPot(_)
+                | Self::Stuntman(_)
+                | Self::Swashbuckler(_)
+                | Self::Misprint(_)
+                | Self::AncientJoker(_)
+                | Self::TheIdol(_)
+                | Self::Cavendish(_)
+                | Self::GrosMichel(_)
+                | Self::Triboulet(_)
+                | Self::Throwback(_)
+                | Self::Ramen(_)
+                | Self::IceCream(_)
+                | Self::Popcorn(_)
+                | Self::Runner(_)
+                | Self::SquareJoker(_)
+                | Self::LuckyCat(_)
+                | Self::Constellation(_)
+                | Self::Hologram(_)
+                | Self::Madness(_)
+                | Self::Vampire(_)
+                | Self::CeremonialDagger(_)
+                | Self::FourFingers(_)
+                | Self::Shortcut(_)
+                | Self::SmearedJoker(_)
+                | Self::Splash(_)
+                | Self::Showman(_)
+                | Self::OopsAllSixes(_)
+                | Self::Seltzer(_)
+                | Self::TheJoker(_)
                 | Self::GreedyJoker(_)
                 | Self::LustyJoker(_)
                 | Self::WrathfulJoker(_)
@@ -879,7 +1315,34 @@ impl JokerEffects for Jokers {
                 | Self::MailInRebate(_)
                 | Self::Luchador(_)
                 | Self::Chicot(_)
-                | Self::Matador(_)
+                | Self::Juggler(_)
+                | Self::Drunkard(_)
+                | Self::Troubadour(_)
+                | Self::MerryAndy(_)
+                | Self::Burglar(_)
+                | Self::TurtleBean(_)
+                | Self::MarbleJoker(_)
+                | Self::Certificate(_)
+                | Self::RiffRaff(_)
+                | Self::Dna(_)
+                | Self::SpaceJoker(_)
+                | Self::SixthSense(_)
+                | Self::BurntJoker(_)
+                | Self::Hiker(_)
+                | Self::LoyaltyCard(_)
+                | Self::GlassJoker(_)
+                | Self::Canio(_)
+                | Self::ToTheMoon(_)
+                | Self::FortuneTeller(_)
+                | Self::RedCard(_)
+                | Self::FlashCard(_)
+                | Self::Campfire(_)
+                | Self::Cartomancer(_)
+                | Self::Vagabond(_)
+                | Self::Superposition(_)
+                | Self::Seance(_)
+                | Self::EightBall(_)
+                | Self::Hallucination(_)
         )
     }
 }
@@ -943,9 +1406,9 @@ mod tests {
     // `effects()` behavior implemented. Shop/pack generation
     // must never offer joker that silently does nothing.
     #[test]
-    fn test_exactly_74_jokers_implemented() {
+    fn test_exactly_140_jokers_implemented() {
         let count = Jokers::iter().filter(|j| j.is_implemented()).count();
-        assert_eq!(count, 74);
+        assert_eq!(count, 140);
     }
 
     #[test]
@@ -2207,7 +2670,15 @@ mod tests {
         g.buy_joker(j).unwrap();
         g.stage = Stage::Blind(Blind::Small);
 
-        let cards: Vec<Card> = g.available.cards().iter().take(5).copied().collect();
+        g.available.empty();
+        let cards = vec![
+            Card::new(Value::King, Suit::Heart),
+            Card::new(Value::Queen, Suit::Heart),
+            Card::new(Value::Jack, Suit::Heart),
+            Card::new(Value::Two, Suit::Heart),
+            Card::new(Value::Three, Suit::Heart),
+        ];
+        g.available.extend(cards.clone());
         for card in &cards {
             g.available.select_card(*card).expect("can select");
         }
@@ -2233,11 +2704,20 @@ mod tests {
         g.buy_joker(j).unwrap();
         g.stage = Stage::Blind(Blind::Small);
 
-        let cards: Vec<Card> = g.available.cards().iter().take(3).copied().collect();
+        // five cards but only two faces: no payout
+        g.available.empty();
+        let cards = vec![
+            Card::new(Value::King, Suit::Heart),
+            Card::new(Value::Queen, Suit::Heart),
+            Card::new(Value::Two, Suit::Heart),
+            Card::new(Value::Three, Suit::Heart),
+            Card::new(Value::Four, Suit::Heart),
+        ];
+        g.available.extend(cards.clone());
         for card in &cards {
             g.available.select_card(*card).expect("can select");
         }
-        assert_eq!(g.available.selected().len(), 3);
+        assert_eq!(g.available.selected().len(), 5);
 
         g.discard_selected().expect("can discard");
         assert_eq!(g.money, 996);
@@ -3122,12 +3602,12 @@ mod tests {
 
     #[test]
     fn test_hanging_chad_buy_flow() {
-        // High Card Ace, alone -> first (only) card retriggers 2 extra times.
-        // before: (5 + 11) * 1 = 16; after: (5 + 11*3) * 1 = 38
+        // High Card Ace, alone -> first (only) card retriggers once.
+        // before: (5 + 11) * 1 = 16; after: (5 + 11*2) * 1 = 27
         let ace = Card::new(Value::Ace, Suit::Heart);
         let hand = SelectHand::new(vec![ace]);
         let j = Jokers::HangingChad(HangingChad::default());
-        score_before_after_joker(j, hand, 16, 38);
+        score_before_after_joker(j, hand, 16, 27);
     }
 
     #[test]
@@ -3137,8 +3617,8 @@ mod tests {
         // to the first King, not the Queen.
         // Pair (level 1): 10 chips, 2 mult. Kings score 10 chips each.
         // before: (10 + 10 + 10) * 2 = 60
-        // after: king1 retriggers (1 base + 2 from HangingChad = 3 triggers),
-        // king2 doesn't: (10 + 10*3 + 10*1) * 2 = 100
+        // after: both Kings are the 1st and 2nd scoring cards, one retrigger each:
+        // (10 + 10*2 + 10*2) * 2 = 100
         let queen = Card::new(Value::Queen, Suit::Diamond);
         let king1 = Card::new(Value::King, Suit::Heart);
         let king2 = Card::new(Value::King, Suit::Spade);
@@ -3253,9 +3733,9 @@ mod tests {
         g.shop.jokers.push(hc.clone());
         g.buy_joker(hc).unwrap();
         g.stage = Stage::Blind(Blind::Small);
-        // + HangingChad: card is first -> +2 more -> 5 triggers total
-        // (5 + 3*5) * 1 = 20
-        assert_eq!(g.calc_score(best.clone()), 20);
+        // + HangingChad: card is first -> +1 more -> 4 triggers total
+        // (5 + 3*4) * 1 = 17
+        assert_eq!(g.calc_score(best.clone()), 17);
     }
 
     #[test]
@@ -3548,11 +4028,11 @@ mod tests {
         assert_eq!(g.calc_score(ace_hand.clone()), 32);
 
         g.discards_remaining -= 1; // 1 discard used
-                         // mult = 1 + (1 - 1) = 1; score = 16
+                                   // mult = 1 + (1 - 1) = 1; score = 16
         assert_eq!(g.calc_score(ace_hand.clone()), 16);
 
         g.discards_remaining -= 1; // 2 discards used
-                         // mult = 1 + (1 - 2) = 0 (floored, not negative); score = 0
+                                   // mult = 1 + (1 - 2) = 0 (floored, not negative); score = 0
         assert_eq!(g.calc_score(ace_hand), 0);
     }
 
@@ -4087,5 +4567,955 @@ mod tests {
         let hand = SelectHand::new(vec![ace]).best_hand().unwrap();
         g.calc_score(hand);
         assert_eq!(g.money, money_before);
+    }
+}
+
+#[cfg(test)]
+mod added_joker_tests {
+    use super::*;
+    use crate::action::Action;
+    use crate::consumable::Consumable;
+    use crate::planet::Planets;
+    use crate::stage::{Blind, Stage};
+
+    fn card(v: Value, s: Suit) -> Card {
+        Card::new(v, s)
+    }
+
+    fn with_id(mut j: Jokers) -> Jokers {
+        j.set_instance_id(mint_joker_id());
+        j
+    }
+
+    #[test]
+    fn order_jokers_puts_plus_mult_left_of_x_mult() {
+        let mut g = Game::default();
+        g.config.order_jokers = true;
+        g.start();
+        let mut poly = Jokers::TheJoker(TheJoker::default());
+        poly.set_edition(Edition::Polychrome);
+        let mut holo_duo = Jokers::TheDuo(TheDuo::default());
+        holo_duo.set_edition(Edition::Holographic);
+        for j in [
+            Jokers::TheDuo(TheDuo::default()),
+            Jokers::Banner(Banner::default()),
+            poly,
+            Jokers::TheJoker(TheJoker::default()),
+            holo_duo,
+            Jokers::Scholar(Scholar::default()),
+        ] {
+            g.jokers.push(with_id(j));
+            g.jokers_changed();
+        }
+        let order: Vec<(&str, Edition)> = g.jokers.iter().map(|j| (j.name(), j.edition())).collect();
+        assert_eq!(
+            order,
+            vec![
+                ("Banner", Edition::Base),
+                ("Joker", Edition::Base),
+                ("Scholar", Edition::Base),
+                ("Joker", Edition::Polychrome),
+                ("The Duo", Edition::Holographic),
+                ("The Duo", Edition::Base),
+            ]
+        );
+    }
+
+    #[test]
+    fn order_jokers_off_by_default() {
+        let g = game_pre(vec![Jokers::TheDuo(TheDuo::default()), Jokers::TheJoker(TheJoker::default())]);
+        assert_eq!(g.jokers[0].name(), "The Duo");
+    }
+
+    /// Fresh game in the small blind holding these jokers.
+    fn game_with(jokers: Vec<Jokers>) -> Game {
+        let mut g = Game::default();
+        g.start();
+        g.handle_action(Action::SelectBlind(Blind::Small)).unwrap();
+        for j in jokers {
+            g.jokers.push(with_id(j));
+        }
+        g.jokers_changed();
+        g
+    }
+
+    fn score(g: &mut Game, cards: Vec<Card>) -> usize {
+        let hand = SelectHand::new(cards)
+            .best_hand_with(g.hand_rules())
+            .unwrap();
+        g.calc_score(hand)
+    }
+
+    fn id_of(g: &Game, i: usize) -> usize {
+        g.jokers[i].instance_id()
+    }
+
+    /// Clear the current blind by playing one card with the score topped up.
+    fn clear_blind(g: &mut Game) {
+        g.score = g.required_score();
+        let c = g.available.cards()[0];
+        g.handle_action(Action::SelectCard(c)).unwrap();
+        g.handle_action(Action::Play()).unwrap();
+        assert_eq!(g.stage, Stage::PostBlind());
+    }
+
+    fn row(g: &Game, name: &str) -> Option<usize> {
+        g.tracking
+            .round_end_rows
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, d)| *d)
+    }
+
+    // ---- money
+
+    #[test]
+    fn golden_cloud9_rocket_pay_at_cash_out() {
+        let mut g = game_with(vec![
+            Jokers::GoldenJoker(GoldenJoker::default()),
+            Jokers::Cloud9(Cloud9::default()),
+            Jokers::Rocket(Rocket::default()),
+        ]);
+        clear_blind(&mut g);
+        assert_eq!(row(&g, "GoldenJoker"), Some(4));
+        assert_eq!(row(&g, "Cloud9"), Some(4)); // four 9s in a standard deck
+        assert_eq!(row(&g, "Rocket"), Some(1));
+        let before = g.money;
+        let reward = g.reward;
+        g.handle_action(Action::CashOut(0)).unwrap();
+        assert_eq!(g.money, before + reward);
+    }
+
+    #[test]
+    fn rocket_grows_after_boss() {
+        let mut g = game_with(vec![Jokers::Rocket(Rocket::default())]);
+        for blind in [Blind::Big, Blind::Boss] {
+            clear_blind(&mut g);
+            g.handle_action(Action::CashOut(0)).unwrap();
+            g.handle_action(Action::NextRound()).unwrap();
+            g.handle_action(Action::SelectBlind(blind)).unwrap();
+        }
+        clear_blind(&mut g);
+        assert_eq!(row(&g, "Rocket"), Some(3)); // $1 + $2 for the boss
+    }
+
+    #[test]
+    fn delayed_gratification_only_without_discards() {
+        let mut g = game_with(vec![Jokers::DelayedGratification(
+            DelayedGratification::default(),
+        )]);
+        clear_blind(&mut g);
+        assert_eq!(row(&g, "DelayedGratification"), Some(8)); // $2 x 4 discards
+
+        let mut g = game_with(vec![Jokers::DelayedGratification(
+            DelayedGratification::default(),
+        )]);
+        let c = g.available.cards()[0];
+        g.handle_action(Action::SelectCard(c)).unwrap();
+        g.handle_action(Action::Discard()).unwrap();
+        clear_blind(&mut g);
+        assert_eq!(row(&g, "DelayedGratification"), None);
+    }
+
+    #[test]
+    fn satellite_counts_distinct_planets() {
+        let mut g = game_with(vec![Jokers::Satellite(Satellite::default())]);
+        g.tracking.planets_used = vec![Planets::Mercury, Planets::Mercury, Planets::Venus];
+        clear_blind(&mut g);
+        assert_eq!(row(&g, "Satellite"), Some(2));
+    }
+
+    #[test]
+    fn todo_list_pays_on_target_hand() {
+        let mut g = game_with(vec![Jokers::ToDoList(ToDoList::default())]);
+        assert!(
+            g.jokers[0].state().selector.is_some(),
+            "target rolled on add"
+        );
+        g.jokers[0].state_mut().selector = Some(SelectorValue::Hand(HandRank::OnePair));
+        let money = g.money;
+        score(
+            &mut g,
+            vec![card(Value::Ace, Suit::Heart), card(Value::Ace, Suit::Spade)],
+        );
+        assert_eq!(g.money, money + 4);
+        score(&mut g, vec![card(Value::Ace, Suit::Heart)]);
+        assert_eq!(g.money, money + 4);
+    }
+
+    #[test]
+    fn egg_and_gift_card_raise_sell_value() {
+        let mut g = game_with(vec![
+            Jokers::Egg(Egg::default()),
+            Jokers::GiftCard(GiftCard::default()),
+        ]);
+        let egg_base = g.jokers[0].sell_value();
+        let gift_base = g.jokers[1].sell_value();
+        clear_blind(&mut g);
+        assert_eq!(g.joker_sell_value(&g.jokers[0].clone()), egg_base + 3 + 1);
+        assert_eq!(g.joker_sell_value(&g.jokers[1].clone()), gift_base + 1);
+    }
+
+    // ---- conditional scoring (pair of aces: (10 + 22) * 2 = 64; ace high: 16)
+
+    #[test]
+    fn blackboard_needs_dark_held_cards() {
+        let mut g = game_with(vec![Jokers::Blackboard(Blackboard::default())]);
+        g.available.empty();
+        g.available.extend(vec![
+            card(Value::Two, Suit::Spade),
+            card(Value::Three, Suit::Club),
+        ]);
+        assert_eq!(score(&mut g, vec![card(Value::Ace, Suit::Heart)]), 48);
+        g.available.extend(vec![card(Value::Four, Suit::Heart)]);
+        assert_eq!(score(&mut g, vec![card(Value::Ace, Suit::Heart)]), 16);
+    }
+
+    #[test]
+    fn bootstraps_two_mult_per_five_dollars() {
+        let mut g = game_with(vec![Jokers::Bootstraps(Bootstraps::default())]);
+        g.money = 12;
+        assert_eq!(score(&mut g, vec![card(Value::Ace, Suit::Heart)]), 16 * 5);
+    }
+
+    #[test]
+    fn seeing_double_and_flower_pot() {
+        let mut g = game_with(vec![Jokers::SeeingDouble(SeeingDouble::default())]);
+        let pair = vec![card(Value::Ace, Suit::Club), card(Value::Ace, Suit::Heart)];
+        assert_eq!(score(&mut g, pair), 128);
+        let pair = vec![card(Value::Ace, Suit::Spade), card(Value::Ace, Suit::Heart)];
+        assert_eq!(score(&mut g, pair), 64);
+
+        let mut g = game_with(vec![Jokers::FlowerPot(FlowerPot::default())]);
+        let quads: Vec<Card> = [Suit::Club, Suit::Spade, Suit::Heart, Suit::Diamond]
+            .iter()
+            .map(|s| card(Value::Ace, *s))
+            .collect();
+        assert_eq!(score(&mut g, quads), (60 + 44) * 7 * 3);
+    }
+
+    #[test]
+    fn stuntman_chips_and_hand_size() {
+        let g = game_with(vec![]);
+        let size = g.hand_size();
+        let mut g = game_with(vec![Jokers::Stuntman(Stuntman::default())]);
+        assert_eq!(g.hand_size(), size - 2);
+        assert_eq!(score(&mut g, vec![card(Value::Ace, Suit::Heart)]), 266);
+    }
+
+    #[test]
+    fn swashbuckler_adds_other_sell_values() {
+        let mut g = game_with(vec![
+            Jokers::Swashbuckler(Swashbuckler::default()),
+            Jokers::TheJoker(TheJoker::default()),
+        ]);
+        let sell = g.jokers[1].sell_value();
+        assert_eq!(
+            score(&mut g, vec![card(Value::Ace, Suit::Heart)]),
+            16 * (1 + sell + 4)
+        );
+    }
+
+    #[test]
+    fn misprint_in_range() {
+        let mut g = game_with(vec![Jokers::Misprint(Misprint::default())]);
+        for _ in 0..50 {
+            let s = score(&mut g, vec![card(Value::Ace, Suit::Heart)]);
+            assert!((16..=16 * 24).contains(&s) && s % 16 == 0);
+        }
+    }
+
+    #[test]
+    fn ancient_idol_triboulet() {
+        let mut g = game_with(vec![Jokers::AncientJoker(AncientJoker::default())]);
+        g.jokers[0].state_mut().selector = Some(SelectorValue::Suit(Suit::Heart));
+        g.jokers_changed();
+        let pair = vec![card(Value::Ace, Suit::Club), card(Value::Ace, Suit::Heart)];
+        assert_eq!(score(&mut g, pair), 32 * 3);
+
+        let mut g = game_with(vec![Jokers::TheIdol(TheIdol::default())]);
+        g.jokers[0].state_mut().selector = Some(SelectorValue::Card(Value::Ace, Suit::Heart));
+        let pair = vec![card(Value::Ace, Suit::Club), card(Value::Ace, Suit::Heart)];
+        assert_eq!(score(&mut g, pair), 128);
+
+        let mut g = game_with(vec![Jokers::Triboulet(Triboulet::default())]);
+        let kings = vec![
+            card(Value::King, Suit::Club),
+            card(Value::King, Suit::Heart),
+        ];
+        assert_eq!(score(&mut g, kings), (10 + 20) * 2 * 4);
+    }
+
+    #[test]
+    fn idol_and_ancient_roll_each_round() {
+        let mut g = game_with(vec![
+            Jokers::AncientJoker(AncientJoker::default()),
+            Jokers::TheIdol(TheIdol::default()),
+        ]);
+        let first = g.jokers[0].state().selector;
+        assert!(matches!(first, Some(SelectorValue::Suit(_))));
+        assert!(matches!(
+            g.jokers[1].state().selector,
+            Some(SelectorValue::Card(_, _))
+        ));
+        clear_blind(&mut g);
+        assert_ne!(
+            g.jokers[0].state().selector,
+            first,
+            "Ancient never repeats its suit"
+        );
+    }
+
+    #[test]
+    fn cavendish_gros_michel_throwback() {
+        let ace = || vec![card(Value::Ace, Suit::Heart)];
+        let mut g = game_with(vec![Jokers::Cavendish(Cavendish::default())]);
+        assert_eq!(score(&mut g, ace()), 48);
+        let mut g = game_with(vec![Jokers::GrosMichel(GrosMichel::default())]);
+        assert_eq!(score(&mut g, ace()), 16 * 16);
+        let mut g = game_with(vec![Jokers::Throwback(Throwback::default())]);
+        g.tracking.blinds_skipped = 2;
+        assert_eq!(score(&mut g, ace()), 16); // 1 mult x 1.5 truncates to 1
+        g.tracking.blinds_skipped = 4;
+        assert_eq!(score(&mut g, ace()), 32);
+    }
+
+    #[test]
+    fn gros_michel_can_go_extinct() {
+        let mut g = game_with(vec![Jokers::GrosMichel(GrosMichel::default())]);
+        g.prob_mult = 100;
+        clear_blind(&mut g);
+        assert!(g.jokers.is_empty());
+    }
+
+    // ---- scaling
+
+    #[test]
+    fn ramen_loses_mult_per_discarded_card() {
+        let mut g = game_with(vec![Jokers::Ramen(Ramen::default())]);
+        let ace = || vec![card(Value::Ace, Suit::Heart), card(Value::Ace, Suit::Club)];
+        assert_eq!(score(&mut g, ace()), 128);
+        let cards: Vec<Card> = g.available.cards().into_iter().take(5).collect();
+        for c in cards {
+            g.handle_action(Action::SelectCard(c)).unwrap();
+        }
+        g.handle_action(Action::Discard()).unwrap();
+        assert!((g.jokers[0].state().counter - 0.05).abs() < 1e-5);
+        g.joker_state_mut(id_of(&g, 0)).unwrap().counter = 0.995;
+        let c = g.available.cards()[0];
+        g.handle_action(Action::SelectCard(c)).unwrap();
+        g.handle_action(Action::Discard()).unwrap();
+        assert!(g.jokers.is_empty(), "eaten at x1");
+    }
+
+    #[test]
+    fn ice_cream_and_popcorn_melt() {
+        let mut g = game_with(vec![Jokers::IceCream(IceCream::default())]);
+        let ace = || vec![card(Value::Ace, Suit::Heart)];
+        assert_eq!(score(&mut g, ace()), 116);
+        assert_eq!(score(&mut g, ace()), 111);
+        for _ in 0..17 {
+            score(&mut g, ace());
+        }
+        assert_eq!(score(&mut g, ace()), 21); // last 5 chips, then gone
+        assert!(g.jokers.is_empty());
+
+        let mut g = game_with(vec![Jokers::Popcorn(Popcorn::default())]);
+        assert_eq!(score(&mut g, ace()), 16 * 21);
+        clear_blind(&mut g);
+        assert_eq!(g.jokers[0].state().counter, 4.0);
+    }
+
+    #[test]
+    fn runner_and_square_grow() {
+        let straight = || {
+            vec![
+                card(Value::Two, Suit::Heart),
+                card(Value::Three, Suit::Club),
+                card(Value::Four, Suit::Heart),
+                card(Value::Five, Suit::Spade),
+                card(Value::Six, Suit::Heart),
+            ]
+        };
+        let mut g = game_with(vec![Jokers::Runner(Runner::default())]);
+        let base = (30 + 20) * 4;
+        assert_eq!(score(&mut g, straight()), base + 15 * 4);
+        assert_eq!(score(&mut g, straight()), base + 30 * 4);
+        assert_eq!(score(&mut g, vec![card(Value::Ace, Suit::Heart)]), 16 + 30);
+
+        let mut g = game_with(vec![Jokers::SquareJoker(SquareJoker::default())]);
+        let four: Vec<Card> = straight().into_iter().take(4).collect();
+        let before = score(&mut game_with(vec![]), four.clone());
+        assert_eq!(score(&mut g, four), before + 4);
+    }
+
+    #[test]
+    fn lucky_cat_counts_lucky_hits() {
+        let mut g = game_with(vec![Jokers::LuckyCat(LuckyCat::default())]);
+        g.prob_mult = 100;
+        let mut lucky = card(Value::Ace, Suit::Heart);
+        lucky.enhancement = Some(Enhancement::Lucky);
+        // (5 + 11) * (1 + 20) * 1.25 = 420
+        assert_eq!(score(&mut g, vec![lucky]), 16 * 26);
+        assert_eq!(g.jokers[0].state().counter, 0.25);
+    }
+
+    #[test]
+    fn constellation_and_hologram_scale() {
+        let mut g = game_with(vec![Jokers::Constellation(Constellation::default())]);
+        g.consumables.push(Consumable::Planet(Planets::Mercury));
+        g.use_consumable(Consumable::Planet(Planets::Mercury))
+            .unwrap();
+        assert!((g.jokers[0].state().counter - 0.1).abs() < 1e-6);
+
+        let mut g = game_with(vec![Jokers::Hologram(Hologram::default())]);
+        g.on_cards_added(4);
+        assert_eq!(score(&mut g, vec![card(Value::Ace, Suit::Heart)]), 32);
+    }
+
+    #[test]
+    fn madness_and_dagger_on_blind_select() {
+        let mut g = Game::default();
+        g.start();
+        for j in [
+            Jokers::CeremonialDagger(CeremonialDagger::default()),
+            Jokers::TheJoker(TheJoker::default()),
+            Jokers::Madness(Madness::default()),
+            Jokers::GreedyJoker(GreedyJoker::default()),
+        ] {
+            g.jokers.push(with_id(j));
+        }
+        g.jokers_changed();
+        let joker_sell = g.jokers[1].sell_value();
+        g.handle_action(Action::SelectBlind(Blind::Small)).unwrap();
+        // Dagger ate The Joker, Madness ate one of the other two
+        assert_eq!(g.jokers.len(), 2);
+        assert!(!g.jokers.iter().any(|j| matches!(j, Jokers::TheJoker(_))));
+        // Madness may have picked the Dagger itself
+        if let Some(d) = g
+            .jokers
+            .iter()
+            .find(|j| matches!(j, Jokers::CeremonialDagger(_)))
+        {
+            assert_eq!(d.state().counter as usize, 2 * joker_sell);
+        }
+        if let Some(m) = g.jokers.iter().find(|j| matches!(j, Jokers::Madness(_))) {
+            assert_eq!(m.state().counter, 0.5);
+        }
+    }
+
+    #[test]
+    fn vampire_strips_enhancements() {
+        let mut g = game_with(vec![Jokers::Vampire(Vampire::default())]);
+        let mut c = g.available.cards()[0];
+        g.available
+            .mutate_card(c.id, |c| c.enhancement = Some(Enhancement::Bonus));
+        c.enhancement = Some(Enhancement::Bonus);
+        g.score = 0;
+        g.handle_action(Action::SelectCard(c)).unwrap();
+        g.handle_action(Action::Play()).unwrap();
+        assert!((g.jokers[0].state().counter - 0.1).abs() < 1e-6);
+        assert!(g
+            .full_deck()
+            .iter()
+            .all(|d| d.id != c.id || d.enhancement.is_none()));
+    }
+
+    // ---- rules
+
+    #[test]
+    fn four_fingers_shortcut_smeared() {
+        let hearts =
+            |vals: &[Value]| -> Vec<Card> { vals.iter().map(|v| card(*v, Suit::Heart)).collect() };
+        let g = game_with(vec![Jokers::FourFingers(FourFingers::default())]);
+        let mut four = hearts(&[Value::Two, Value::Five, Value::Nine, Value::King]);
+        four.push(card(Value::Ace, Suit::Club));
+        let made = SelectHand::new(four)
+            .best_hand_with(g.hand_rules())
+            .unwrap();
+        assert_eq!(made.rank, HandRank::Flush);
+        assert_eq!(made.hand.len(), 4);
+
+        let g = game_with(vec![Jokers::Shortcut(Shortcut::default())]);
+        let mut gappy = hearts(&[Value::Two, Value::Four, Value::Six, Value::Eight]);
+        gappy.push(card(Value::Ten, Suit::Club));
+        let made = SelectHand::new(gappy)
+            .best_hand_with(g.hand_rules())
+            .unwrap();
+        assert_eq!(made.rank, HandRank::Straight);
+
+        let g = game_with(vec![Jokers::SmearedJoker(SmearedJoker::default())]);
+        let mut red = hearts(&[Value::Two, Value::Five, Value::Nine]);
+        red.extend([
+            card(Value::King, Suit::Diamond),
+            card(Value::Ace, Suit::Diamond),
+        ]);
+        let made = SelectHand::new(red).best_hand_with(g.hand_rules()).unwrap();
+        assert_eq!(made.rank, HandRank::Flush);
+    }
+
+    #[test]
+    fn smeared_applies_to_suit_jokers() {
+        let diamond = || vec![card(Value::Ace, Suit::Diamond)];
+        let mut g = game_with(vec![Jokers::LustyJoker(LustyJoker::default())]);
+        assert_eq!(score(&mut g, diamond()), 16);
+        let mut g = game_with(vec![
+            Jokers::LustyJoker(LustyJoker::default()),
+            Jokers::SmearedJoker(SmearedJoker::default()),
+        ]);
+        assert_eq!(score(&mut g, diamond()), 16 * 4);
+    }
+
+    #[test]
+    fn without_rules_nothing_changes() {
+        let mut four: Vec<Card> = [Value::Two, Value::Five, Value::Nine, Value::King]
+            .iter()
+            .map(|v| card(*v, Suit::Heart))
+            .collect();
+        four.push(card(Value::Ace, Suit::Club));
+        assert_eq!(
+            SelectHand::new(four).best_hand().unwrap().rank,
+            HandRank::HighCard
+        );
+    }
+
+    #[test]
+    fn splash_scores_every_card() {
+        let play = |jokers: Vec<Jokers>| {
+            let mut g = game_with(jokers);
+            g.score = 0;
+            let cards = vec![
+                card(Value::Ace, Suit::Heart),
+                card(Value::King, Suit::Spade),
+            ];
+            g.available.empty();
+            g.available.extend(cards.clone());
+            for c in cards {
+                g.handle_action(Action::SelectCard(c)).unwrap();
+            }
+            g.handle_action(Action::Play()).unwrap();
+            g.score
+        };
+        assert_eq!(play(vec![]), 16); // ace high, the king is a kicker
+        assert_eq!(play(vec![Jokers::Splash(Splash::default())]), 26);
+    }
+
+    #[test]
+    fn oops_doubles_probabilities() {
+        let mut g = game_with(vec![Jokers::OopsAllSixes(OopsAllSixes::default())]);
+        assert!((0..100).all(|_| g.prob_roll(1, 2)));
+    }
+
+    #[test]
+    fn seltzer_retriggers_for_eight_hands() {
+        let mut g = game_with(vec![Jokers::Seltzer(Seltzer::default())]);
+        let ace = || vec![card(Value::Ace, Suit::Heart)];
+        for _ in 0..8 {
+            assert_eq!(score(&mut g, ace()), 5 + 22);
+        }
+        assert!(g.jokers.is_empty());
+        assert_eq!(score(&mut g, ace()), 16);
+    }
+
+    // ---- jokers added for the RL env (house rules where noted)
+
+    /// Fresh game before the small blind is selected, holding these jokers.
+    use crate::card::Seal;
+
+    fn game_pre(jokers: Vec<Jokers>) -> Game {
+        let mut g = Game::default();
+        g.start();
+        for j in jokers {
+            g.jokers.push(with_id(j));
+        }
+        g.jokers_changed();
+        g
+    }
+
+    /// PostBlind -> cash out -> shop -> next blind selected.
+    fn next_blind(g: &mut Game) {
+        while !g.stage.is_blind() {
+            let a = g
+                .gen_actions()
+                .find(|a| {
+                    matches!(
+                        a,
+                        Action::CashOut(_) | Action::NextRound() | Action::SelectBlind(_)
+                    )
+                })
+                .expect("advance action");
+            g.handle_action(a).unwrap();
+        }
+    }
+
+    fn set_hand(g: &mut Game, cards: Vec<Card>) {
+        g.available.empty();
+        g.available.extend(cards);
+    }
+
+    fn play(g: &mut Game, cards: &[Card]) {
+        for c in cards {
+            g.handle_action(Action::SelectCard(*c)).unwrap();
+        }
+        g.handle_action(Action::Play()).unwrap();
+    }
+
+    fn discard(g: &mut Game, cards: &[Card]) {
+        for c in cards {
+            g.handle_action(Action::SelectCard(*c)).unwrap();
+        }
+        g.handle_action(Action::Discard()).unwrap();
+    }
+
+    #[test]
+    fn hand_and_discard_limit_jokers() {
+        let g = game_pre(vec![]);
+        let (hs, hands, disc) = (g.hand_size(), g.plays_per_round(), g.discards_per_round());
+        let g = game_pre(vec![Jokers::Juggler(Juggler::default())]);
+        assert_eq!(g.hand_size(), hs + 1);
+        let g = game_pre(vec![Jokers::Drunkard(Drunkard::default())]);
+        assert_eq!(g.discards_per_round(), disc + 1);
+        let g = game_pre(vec![Jokers::Troubadour(Troubadour::default())]);
+        assert_eq!((g.hand_size(), g.plays_per_round()), (hs + 2, hands - 1));
+        let g = game_pre(vec![Jokers::MerryAndy(MerryAndy::default())]);
+        assert_eq!((g.hand_size(), g.discards_per_round()), (hs - 1, disc + 3));
+        let g = game_pre(vec![
+            Jokers::Burglar(Burglar::default()),
+            Jokers::Drunkard(Drunkard::default()),
+        ]);
+        assert_eq!(
+            (g.plays_per_round(), g.discards_per_round()),
+            (hands + 3, 0)
+        );
+    }
+
+    #[test]
+    fn burglar_applies_when_blind_selected() {
+        let mut g = game_pre(vec![Jokers::Burglar(Burglar::default())]);
+        g.handle_action(Action::SelectBlind(Blind::Small)).unwrap();
+        assert_eq!(g.plays, g.config.plays + 3);
+        assert_eq!(g.discards(), 0);
+    }
+
+    #[test]
+    fn turtle_bean_shrinks_each_round_then_leaves() {
+        let mut g = game_pre(vec![Jokers::TurtleBean(TurtleBean::default())]);
+        g.handle_action(Action::SelectBlind(Blind::Small)).unwrap();
+        assert_eq!(g.hand_size(), 12);
+        assert_eq!(g.available.cards().len(), 12);
+        for size in [11, 10, 9] {
+            clear_blind(&mut g);
+            next_blind(&mut g);
+            assert_eq!(g.hand_size(), size);
+            assert_eq!(g.available.cards().len(), size);
+        }
+        clear_blind(&mut g);
+        assert!(g.jokers.is_empty());
+        assert_eq!(g.hand_size(), 8);
+    }
+
+    #[test]
+    fn marble_adds_stone_card_on_blind_select() {
+        let mut g = game_pre(vec![Jokers::MarbleJoker(MarbleJoker::default())]);
+        g.handle_action(Action::SelectBlind(Blind::Small)).unwrap();
+        let deck = g.full_deck();
+        assert_eq!(deck.len(), 53);
+        assert_eq!(
+            deck.iter()
+                .filter(|c| c.enhancement == Some(Enhancement::Stone))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn certificate_adds_sealed_card_to_first_hand() {
+        let mut g = game_pre(vec![Jokers::Certificate(Certificate::default())]);
+        g.handle_action(Action::SelectBlind(Blind::Small)).unwrap();
+        assert_eq!(g.available.cards().len(), 9);
+        assert_eq!(g.full_deck().len(), 53);
+        assert!(g.available.cards().iter().any(|c| c.seal.is_some()));
+    }
+
+    #[test]
+    fn riff_raff_makes_two_common_jokers() {
+        let mut g = game_pre(vec![Jokers::RiffRaff(RiffRaff::default())]);
+        g.handle_action(Action::SelectBlind(Blind::Small)).unwrap();
+        assert_eq!(g.jokers.len(), 3);
+        assert!(g.jokers[1..].iter().all(|j| j.rarity() == Rarity::Common));
+    }
+
+    #[test]
+    fn dna_copies_single_card_first_hand_only() {
+        let mut g = game_with(vec![Jokers::Dna(Dna::default())]);
+        let mut ace = card(Value::Ace, Suit::Spade);
+        ace.seal = Some(Seal::Gold);
+        let others: Vec<Card> = (0..7).map(|_| card(Value::Two, Suit::Club)).collect();
+        let mut hand = vec![ace];
+        hand.extend(others.clone());
+        set_hand(&mut g, hand);
+        let before = g.full_deck().len();
+        play(&mut g, &[ace]);
+        assert_eq!(g.full_deck().len(), before + 1);
+        assert!(g
+            .available
+            .cards()
+            .iter()
+            .any(|c| c.value == Value::Ace && c.seal == Some(Seal::Gold) && c.id != ace.id));
+        // second hand: no copy
+        let before = g.full_deck().len();
+        play(&mut g, &[others[0]]);
+        assert_eq!(g.full_deck().len(), before);
+    }
+
+    #[test]
+    fn space_joker_levels_played_hand() {
+        let mut g = game_with(vec![
+            Jokers::SpaceJoker(SpaceJoker::default()),
+            Jokers::OopsAllSixes(OopsAllSixes::default()),
+            Jokers::OopsAllSixes(OopsAllSixes::default()),
+        ]);
+        let a = card(Value::Ace, Suit::Spade);
+        let b = card(Value::Ace, Suit::Heart);
+        set_hand(&mut g, vec![a, b, card(Value::Two, Suit::Club)]);
+        play(&mut g, &[a, b]);
+        assert_eq!(g.planetarium.level(HandRank::OnePair).level, 2);
+    }
+
+    #[test]
+    fn sixth_sense_destroys_lone_six_for_a_spectral() {
+        let mut g = game_with(vec![Jokers::SixthSense(SixthSense::default())]);
+        let six = card(Value::Six, Suit::Spade);
+        set_hand(&mut g, vec![six, card(Value::Two, Suit::Club)]);
+        let before = g.full_deck().len();
+        play(&mut g, &[six]);
+        assert_eq!(g.full_deck().len(), before - 1);
+        assert!(matches!(
+            g.consumables.as_slice(),
+            [Consumable::Spectral(_)]
+        ));
+    }
+
+    #[test]
+    fn burnt_joker_levels_first_discarded_hand() {
+        let mut g = game_with(vec![Jokers::BurntJoker(BurntJoker::default())]);
+        let (a, b, c, d) = (
+            card(Value::Nine, Suit::Spade),
+            card(Value::Nine, Suit::Heart),
+            card(Value::King, Suit::Spade),
+            card(Value::King, Suit::Heart),
+        );
+        set_hand(&mut g, vec![a, b, c, d]);
+        discard(&mut g, &[a, b]);
+        assert_eq!(g.planetarium.level(HandRank::OnePair).level, 2);
+        discard(&mut g, &[c, d]);
+        assert_eq!(g.planetarium.level(HandRank::OnePair).level, 2);
+    }
+
+    #[test]
+    fn hiker_gives_permanent_chips_per_trigger() {
+        let mut g = game_with(vec![Jokers::Hiker(Hiker::default())]);
+        let ace = card(Value::Ace, Suit::Spade);
+        set_hand(&mut g, vec![ace, card(Value::Two, Suit::Club)]);
+        play(&mut g, &[ace]);
+        let after = g.full_deck().into_iter().find(|c| c.id == ace.id).unwrap();
+        assert_eq!(after.bonus_chips, 5);
+        assert_eq!(after.chips(), 16);
+    }
+
+    #[test]
+    fn loyalty_card_x4_every_sixth_hand() {
+        let mut g = game_with(vec![Jokers::LoyaltyCard(LoyaltyCard::default())]);
+        let ace = || vec![card(Value::Ace, Suit::Heart)];
+        for _ in 0..5 {
+            assert_eq!(score(&mut g, ace()), 16);
+        }
+        assert_eq!(score(&mut g, ace()), 64);
+        assert_eq!(score(&mut g, ace()), 16);
+    }
+
+    #[test]
+    fn glass_joker_and_canio_grow_on_destroyed_cards() {
+        let mut g = game_with(vec![
+            Jokers::GlassJoker(GlassJoker::default()),
+            Jokers::Canio(Canio::default()),
+        ]);
+        let mut glass = card(Value::Two, Suit::Club);
+        glass.enhancement = Some(Enhancement::Glass);
+        let king = card(Value::King, Suit::Club);
+        set_hand(&mut g, vec![glass, king]);
+        g.destroy_card(glass.id);
+        g.destroy_card(king.id);
+        assert_eq!(g.jokers[0].state().counter, 0.75);
+        assert_eq!(g.jokers[1].state().counter, 1.0);
+        // (5 + 11) * 1 -> x1.75 floors to 1 -> x2 = 32
+        assert_eq!(score(&mut g, vec![card(Value::Ace, Suit::Heart)]), 32);
+    }
+
+    #[test]
+    fn to_the_moon_doubles_interest() {
+        let reward = |jokers: Vec<Jokers>| {
+            let mut g = game_with(jokers);
+            g.money = 20;
+            clear_blind(&mut g);
+            g.reward
+        };
+        let plain = reward(vec![]);
+        let moon = reward(vec![Jokers::ToTheMoon(ToTheMoon::default())]);
+        assert_eq!(moon, plain + 4);
+    }
+
+    // ---- shop / consumable jokers (idle in the RL env, which skips the shop)
+
+    fn oops2() -> Vec<Jokers> {
+        vec![
+            Jokers::OopsAllSixes(OopsAllSixes::default()),
+            Jokers::OopsAllSixes(OopsAllSixes::default()),
+        ]
+    }
+
+    fn tarots(g: &Game) -> usize {
+        g.consumables
+            .iter()
+            .filter(|c| matches!(c, Consumable::Tarot(_)))
+            .count()
+    }
+
+    #[test]
+    fn fortune_teller_counts_tarots_used() {
+        let mut g = game_with(vec![Jokers::FortuneTeller(FortuneTeller::default())]);
+        g.tracking.tarots_used = 3;
+        assert_eq!(score(&mut g, vec![card(Value::Ace, Suit::Heart)]), 16 * 4);
+    }
+
+    #[test]
+    fn tarot_use_is_counted() {
+        use crate::tarot::{Tarot, TarotEffect};
+        let mut g = game_with(vec![]);
+        Tarot::Hermit.apply(&mut g).unwrap();
+        assert_eq!(g.tracking.tarots_used, 1);
+    }
+
+    #[test]
+    fn flash_card_grows_on_reroll() {
+        let mut g = game_with(vec![Jokers::FlashCard(FlashCard::default())]);
+        g.stage = Stage::Shop();
+        g.money = 100;
+        g.reroll().unwrap();
+        g.reroll().unwrap();
+        assert_eq!(g.jokers[0].state().counter, 4.0);
+        g.stage = Stage::Blind(Blind::Small);
+        assert_eq!(score(&mut g, vec![card(Value::Ace, Suit::Heart)]), 16 * 5);
+    }
+
+    #[test]
+    fn red_card_grows_on_skipped_pack() {
+        let mut g = game_with(vec![Jokers::RedCard(RedCard::default())]);
+        g.stage = Stage::PackOpen();
+        g.skip_pack().unwrap();
+        assert_eq!(g.jokers[0].state().counter, 3.0);
+    }
+
+    #[test]
+    fn hallucination_may_make_tarot_on_pack_open() {
+        use crate::pack::{Pack, PackCategory, PackContent, PackSize};
+        let mut jokers = oops2();
+        jokers.push(Jokers::Hallucination(Hallucination::default()));
+        let mut g = game_with(jokers);
+        g.stage = Stage::Shop();
+        g.money = 100;
+        let pack = Pack {
+            category: PackCategory::Celestial,
+            size: PackSize::Normal,
+            contents: vec![PackContent::Planet(Planets::Mercury)],
+        };
+        g.shop.packs.push(pack.clone());
+        g.buy_pack(pack).unwrap();
+        assert_eq!(tarots(&g), 1);
+    }
+
+    #[test]
+    fn campfire_grows_on_sells_and_resets_after_boss() {
+        let mut g = game_with(vec![Jokers::Campfire(Campfire::default())]);
+        g.consumables.push(Consumable::Planet(Planets::Mercury));
+        g.sell_consumable(0).unwrap();
+        assert_eq!(g.jokers[0].state().counter, 0.25);
+        g.blind = None;
+        g.handle_round_end_for_test();
+        assert_eq!(g.jokers[0].state().counter, 0.0);
+    }
+
+    #[test]
+    fn cartomancer_makes_tarot_on_blind_select() {
+        let mut g = game_pre(vec![Jokers::Cartomancer(Cartomancer::default())]);
+        g.handle_action(Action::SelectBlind(Blind::Small)).unwrap();
+        assert_eq!(tarots(&g), 1);
+    }
+
+    #[test]
+    fn vagabond_makes_tarot_when_poor() {
+        let mut g = game_with(vec![Jokers::Vagabond(Vagabond::default())]);
+        g.money = 4;
+        let a = card(Value::Ace, Suit::Heart);
+        set_hand(&mut g, vec![a, card(Value::Two, Suit::Club)]);
+        play(&mut g, &[a]);
+        assert_eq!(tarots(&g), 1);
+        g.money = 5;
+        let b = g.available.cards()[0];
+        play(&mut g, &[b]);
+        assert_eq!(tarots(&g), 1);
+    }
+
+    #[test]
+    fn superposition_and_seance() {
+        let mut g = game_with(vec![
+            Jokers::Superposition(Superposition::default()),
+            Jokers::Seance(Seance::default()),
+        ]);
+        let hand: Vec<Card> = [
+            Value::Ace,
+            Value::Two,
+            Value::Three,
+            Value::Four,
+            Value::Five,
+        ]
+        .iter()
+        .map(|v| card(*v, Suit::Heart))
+        .collect();
+        set_hand(&mut g, hand.clone());
+        play(&mut g, &hand);
+        assert_eq!(tarots(&g), 1);
+        assert!(g
+            .consumables
+            .iter()
+            .any(|c| matches!(c, Consumable::Spectral(_))));
+    }
+
+    #[test]
+    fn eight_ball_makes_tarot_per_scored_eight() {
+        let mut jokers = oops2();
+        jokers.push(Jokers::EightBall(EightBall::default()));
+        let mut g = game_with(jokers);
+        let e = card(Value::Eight, Suit::Heart);
+        set_hand(&mut g, vec![e, card(Value::Two, Suit::Club)]);
+        play(&mut g, &[e]);
+        assert_eq!(tarots(&g), 1);
+    }
+
+    #[test]
+    fn blind_ceiling_counts_final_hand_jokers() {
+        let plain = game_with(vec![]).estimate_blind_ceiling(0, 1);
+        let g = game_with(vec![]);
+        assert!(plain >= g.required_score() / 4, "a fresh hand should score something");
+        // Same seed and deck order: Acrobat's x3 on the last hand raises only that hand.
+        let mut a = game_with(vec![]);
+        a.jokers.push(with_id(Jokers::Acrobat(Acrobat::default())));
+        a.jokers_changed();
+        let mut b = a.clone();
+        b.jokers.clear();
+        b.jokers_changed();
+        let (with, without) = (a.estimate_blind_ceiling(0, 1), b.estimate_blind_ceiling(0, 1));
+        let per_hand = without / b.plays;
+        assert_eq!(with, without + 2 * per_hand);
     }
 }

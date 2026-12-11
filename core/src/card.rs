@@ -33,6 +33,9 @@ pub struct Card {
     pub edition: Edition,
     pub enhancement: Option<Enhancement>,
     pub seal: Option<Seal>,
+    /// Permanent chips added by Hiker.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bonus_chips: usize,
 }
 
 impl Card {
@@ -45,6 +48,7 @@ impl Card {
             edition: Edition::Base,
             enhancement: None,
             seal: None,
+            bonus_chips: 0,
         }
     }
 
@@ -73,6 +77,10 @@ impl Card {
     }
 
     pub fn chips(&self) -> usize {
+        self.bonus_chips + self.rank_chips()
+    }
+
+    fn rank_chips(&self) -> usize {
         match self.value {
             Value::Two => 2,
             Value::Three => 3,

@@ -90,6 +90,8 @@ pub(crate) trait RngBackend {
     fn roll_random_edition(&mut self) -> Edition;
     fn roll_random_suit(&mut self) -> Suit;
     fn roll_random_value(&mut self) -> Value;
+    /// Uniform integer in `lo..=hi`.
+    fn roll_range(&mut self, lo: usize, hi: usize) -> usize;
     fn pick_random_card(&mut self, available: Vec<Card>) -> Card;
     fn gen_random_card(
         &mut self,
@@ -256,6 +258,10 @@ impl RngBackend for FastBackend {
     fn roll_random_value(&mut self) -> Value {
         let values: Vec<Value> = Value::iter().collect();
         values[self.rng.gen_range(0..values.len())]
+    }
+
+    fn roll_range(&mut self, lo: usize, hi: usize) -> usize {
+        self.rng.gen_range(lo..=hi)
     }
 
     fn pick_random_card(&mut self, available: Vec<Card>) -> Card {
@@ -520,6 +526,10 @@ impl RngBackend for RealBackend {
         self.fast.roll_random_value()
     }
 
+    fn roll_range(&mut self, lo: usize, hi: usize) -> usize {
+        self.fast.roll_range(lo, hi)
+    }
+
     fn pick_random_card(&mut self, available: Vec<Card>) -> Card {
         self.fast.pick_random_card(available)
     }
@@ -707,6 +717,13 @@ impl RngBackend for Backend {
         match self {
             Backend::Fast(b) => b.roll_random_value(),
             Backend::Real(b) => b.roll_random_value(),
+        }
+    }
+
+    fn roll_range(&mut self, lo: usize, hi: usize) -> usize {
+        match self {
+            Backend::Fast(b) => b.roll_range(lo, hi),
+            Backend::Real(b) => b.roll_range(lo, hi),
         }
     }
 

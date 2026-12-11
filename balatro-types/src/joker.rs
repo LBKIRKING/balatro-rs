@@ -1,4 +1,5 @@
 use crate::card::{Edition, Suit, Value};
+use crate::rank::HandRank;
 #[cfg(feature = "python")]
 use pyo3::pyclass;
 use strum::EnumIter;
@@ -52,6 +53,8 @@ pub struct Stickers {
 pub enum SelectorValue {
     Suit(Suit),
     Value(Value),
+    Card(Value, Suit),
+    Hand(HandRank),
 }
 
 /// Per-instance persistent state slot, uniform across all jokers and mostly
@@ -63,6 +66,9 @@ pub enum SelectorValue {
 pub struct JokerState {
     pub counter: f32,
     pub selector: Option<SelectorValue>,
+    /// Sell value gained on top of the base (Egg, Gift Card).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub extra_value: usize,
 }
 
 /// `Jokers` is the definitive static repr of all jokers in the game.
